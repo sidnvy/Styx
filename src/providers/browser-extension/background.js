@@ -97,12 +97,14 @@ function createExtensionController(chromeApi, env = {}) {
 
   async function listAttachableTabs(options = {}) {
     const excludeIsolated = Boolean(options.excludeIsolated);
+    const includeFrozen = Boolean(options.includeFrozen);
     const tabs = await chromeApi.tabs.query({});
     return tabs
       .filter(
         (tab) =>
           typeof tab.id === "number" &&
           !tab.discarded &&
+          (!tab.frozen || includeFrozen) &&
           isAttachableUrl(tab.url || tab.pendingUrl),
       )
       .filter((tab) => !excludeIsolated || !isolatedTabIds.has(tab.id))
@@ -258,7 +260,10 @@ function createExtensionController(chromeApi, env = {}) {
       switch (method) {
         case "tabs.list": {
           result = {
-            tabs: await listAttachableTabs({ excludeIsolated: Boolean(params.excludeIsolated) }),
+            tabs: await listAttachableTabs({
+              excludeIsolated: Boolean(params.excludeIsolated),
+              includeFrozen: Boolean(params.includeFrozen),
+            }),
           };
           break;
         }
@@ -481,7 +486,12 @@ function createExtensionController(chromeApi, env = {}) {
     });
 
     chromeApi.tabs.onCreated.addListener((tab) => {
-      if (typeof tab?.id === "number" && isAttachableUrl(tab.url || tab.pendingUrl)) {
+      if (
+        typeof tab?.id === "number" &&
+        !tab.discarded &&
+        !tab.frozen &&
+        isAttachableUrl(tab.url || tab.pendingUrl)
+      ) {
         emitEvent("chrome.tabs.onCreated", [
           normalizeTab(tab, isolatedTabIds.has(tab.id) || creatingIsolatedCount > 0),
         ]);
@@ -489,10 +499,17 @@ function createExtensionController(chromeApi, env = {}) {
     });
 
     chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-      if (typeof tabId === "number" && changeInfo?.url && isAttachableUrl(changeInfo.url)) {
+      const nextUrl = changeInfo?.url || tab?.url || tab?.pendingUrl;
+      if (
+        typeof tabId === "number" &&
+        (changeInfo?.url || changeInfo?.frozen === false) &&
+        !tab?.discarded &&
+        !tab?.frozen &&
+        isAttachableUrl(nextUrl)
+      ) {
         emitEvent("chrome.tabs.onUpdated", [
           normalizeTab(
-            { ...tab, id: tabId, url: changeInfo.url },
+            { ...tab, id: tabId, url: nextUrl },
             isolatedTabIds.has(tabId) || creatingIsolatedCount > 0,
           ),
         ]);

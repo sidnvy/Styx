@@ -156,7 +156,6 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
         let mut stdin_closed = false;
         let mut line_buf = String::new();
         loop {
-            line_buf.clear();
             tokio::select! {
                 from_chrome = in_rx.recv() => {
                     match from_chrome {
@@ -180,11 +179,12 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
                     match from_host {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let clean = line_buf.trim();
+                            let clean = line_buf.trim().to_owned();
+                            line_buf.clear();
                             if clean.is_empty() {
                                 continue;
                             }
-                            if out_tx.send(clean.to_owned()).await.is_err() {
+                            if out_tx.send(clean).await.is_err() {
                                 stdin_closed = true;
                                 break;
                             }

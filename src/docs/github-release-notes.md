@@ -8,18 +8,17 @@ computer.
 
 ## Changes
 
-Styx `0.8.10` adds Host-side idle auto-park and layered Chrome Tab Group cleanup on top of the `0.8.9` baseline:
+Styx `0.8.11` fixes Chrome frozen-tab `connectOverCDP` timeouts (`capability_unsupported`) and strengthens extension bridge resilience on top of `0.8.10`:
 
-- **4-minute idle auto-park & Tab Group continuity (`browser_sessions` / `cdp_relay`)**:
-  - Automatically parks idle browser sessions after 240 seconds (`DEFAULT_IDLE_PARK_TIMEOUT`), cleanly closing the Playwright worker and CDP WebSocket so `chrome.debugger` detaches without closing user tabs, while preserving `browser_session_id`, `owner_default`, and operator ownership.
-  - Remembers Chrome `groupId` per session key so waking a parked `bg-...` Tab Group re-attaches directly to the existing group instead of opening a duplicate.
-- **Layered Styx Tab Group cleanup (`browser_extension` / `cdp_proxy`)**:
-  - Explicit `browser_close` on an isolated `bg-...` Tab Group closes its Styx-owned tabs while leaving `existing-browser` detach-only.
-  - Idle parking automatically removes untouched `about:blank`-only Tab Groups and collapses inactive navigated Tab Groups (`tabGroups.collapse`), expanding them again on wake.
-  - Reaps abandoned parked `bg-...` Tab Groups beyond the 3 most recent or 2-hour TTL while skipping any group with an active tab.
-  - Local `cdp-proxy` uses a stable `sessionKey` so IDE reconnects reuse the same Tab Group, and extension `0.2.1` adds a **Close Styx tabs (N)** popup button.
-- **Previous `0.8.9` & `0.8.8` baseline**:
-  - CDP `targetInfo.targetId == frameTree.frame.id` identity normalization, strict per-`sessionId` FIFO CDP ordering, cancellation-safe RAII tab ownership, lazy non-blocking indicator/focus emulation, Memory Saver `tab.discarded` filtering, and idle WebSocket `Pong` flushing.
+- **Frozen/unresponsive tab resilience (`cdp_relay`)**:
+  - `attach_tab` now treats a 2s `Page.getFrameTree` timeout or renderer error as `tab_renderer_unresponsive` and detaches cleanly instead of emitting `Target.attachedToTarget` for a frozen tab whose hanging renderer commands would time out the entire `connectOverCDP` handshake.
+  - Waking a parked `bg-...` Tab Group uses `includeFrozen: true` during lookup and falls back cleanly to creating a fresh tab when all remembered tabs remain unresponsive.
+- **Chrome Extension `0.2.2` frozen-tab filtering (`browser-extension`)**:
+  - Upfront filtering excludes `tab.frozen === true` tabs from `extension.hello`, `SharedExisting` `tabs.list`, and `onCreated`/`onUpdated` announcements while honoring `includeFrozen: true` for Tab Group lifecycle management and re-announcing tabs automatically when Chrome unfreezes them (`changeInfo.frozen === false`).
+- **Native Messaging cancel safety (`native_host`)**:
+  - Preserves partial `read_line` buffers across `tokio::select!` turns in `run_native_messaging_bridge` instead of clearing `line_buf` before polling.
+- **Previous `0.8.10` & `0.8.9` baseline**:
+  - 4-minute Host-side idle auto-park (`DEFAULT_IDLE_PARK_TIMEOUT = 240s`), Chrome Tab Group continuity across park/wake, layered Styx Tab Group cleanup (`browser_close`, collapse/reap, `cdp-proxy` `sessionKey` reuse, **Close Styx tabs (N)** popup button), and CDP `targetId` normalization.
 
 All existing Gateway MCP tool names, Host identities, device pairings, browser
 profiles, and Android/Windows/macOS release signing identities remain unchanged.
