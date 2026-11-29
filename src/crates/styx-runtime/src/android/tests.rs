@@ -496,7 +496,11 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
         .unwrap(),
     );
     assert_eq!(created_display["environment_id"], device.as_str());
-    assert!(created_display["operation_id"]["host_generation"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        created_display["operation_id"]["host_generation"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(created_display["display_id"], 9);
     let launched = data(
         mcp.call_tool(call(
@@ -507,7 +511,11 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
         .unwrap(),
     );
     assert_eq!(launched["environment_id"], device.as_str());
-    assert!(launched["operation_id"]["host_generation"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        launched["operation_id"]["host_generation"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(launched["display_id"], 9);
     let destroyed = data(
         mcp.call_tool(call(
@@ -518,7 +526,11 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
         .unwrap(),
     );
     assert_eq!(destroyed["environment_id"], device.as_str());
-    assert!(destroyed["operation_id"]["host_generation"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        destroyed["operation_id"]["host_generation"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(destroyed["display_id"], 9);
     let secondary = data(
         mcp.call_tool(call(

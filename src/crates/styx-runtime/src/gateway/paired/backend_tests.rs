@@ -36,15 +36,13 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
     .unwrap();
     let create_validator = jsonschema::validator_for(&create_schema["inputSchema"]).unwrap();
     assert!(create_validator.is_valid(&json!({})));
-    assert!(
-        create_validator.is_valid(&json!({
-            "environment_id":"pixel",
-            "name":"styx-agent",
-            "width":1080,
-            "height":2340,
-            "density_dpi":420
-        }))
-    );
+    assert!(create_validator.is_valid(&json!({
+        "environment_id":"pixel",
+        "name":"styx-agent",
+        "width":1080,
+        "height":2340,
+        "density_dpi":420
+    })));
     assert!(!create_validator.is_valid(&json!({"width":100})));
     let destroy_schema = serde_json::to_value(
         display_tools
@@ -66,13 +64,11 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
     .unwrap();
     let launch_validator = jsonschema::validator_for(&launch_schema["inputSchema"]).unwrap();
     assert!(launch_validator.is_valid(&json!({"package_name":"com.android.settings"})));
-    assert!(
-        launch_validator.is_valid(&json!({
-            "package_name":"com.android.settings",
-            "display_id":7,
-            "clear_task":true
-        }))
-    );
+    assert!(launch_validator.is_valid(&json!({
+        "package_name":"com.android.settings",
+        "display_id":7,
+        "clear_task":true
+    })));
     assert!(!launch_validator.is_valid(&json!({"display_id":7})));
     for name in [
         "android_launch_app",

@@ -8,17 +8,15 @@ computer.
 
 ## Changes
 
-Styx `0.8.11` fixes Chrome frozen-tab `connectOverCDP` timeouts (`capability_unsupported`) and strengthens extension bridge resilience on top of `0.8.10`:
+Styx `0.8.12` introduces first-party Android Tier 2 virtual display management and multi-display isolation on top of the `0.8.11` baseline:
 
-- **Frozen/unresponsive tab resilience (`cdp_relay`)**:
-  - `attach_tab` now treats a 2s `Page.getFrameTree` timeout or renderer error as `tab_renderer_unresponsive` and detaches cleanly instead of emitting `Target.attachedToTarget` for a frozen tab whose hanging renderer commands would time out the entire `connectOverCDP` handshake.
-  - Waking a parked `bg-...` Tab Group uses `includeFrozen: true` during lookup and falls back cleanly to creating a fresh tab when all remembered tabs remain unresponsive.
-- **Chrome Extension `0.2.2` frozen-tab filtering (`browser-extension`)**:
-  - Upfront filtering excludes `tab.frozen === true` tabs from `extension.hello`, `SharedExisting` `tabs.list`, and `onCreated`/`onUpdated` announcements while honoring `includeFrozen: true` for Tab Group lifecycle management and re-announcing tabs automatically when Chrome unfreezes them (`changeInfo.frozen === false`).
-- **Native Messaging cancel safety (`native_host`)**:
-  - Preserves partial `read_line` buffers across `tokio::select!` turns in `run_native_messaging_bridge` instead of clearing `line_buf` before polling.
-- **Previous `0.8.10` & `0.8.9` baseline**:
-  - 4-minute Host-side idle auto-park (`DEFAULT_IDLE_PARK_TIMEOUT = 240s`), Chrome Tab Group continuity across park/wake, layered Styx Tab Group cleanup (`browser_close`, collapse/reap, `cdp-proxy` `sessionKey` reuse, **Close Styx tabs (N)** popup button), and CDP `targetId` normalization.
+- **Android Tier 2 `vdisplay-helper` (`styx-vdisplay`, UID 2000 shell)**:
+  - Adds managed virtual display lifecycle (`android_create_display`, `android_destroy_display`), targeted display app launching (`android_launch_app` via `cmd activity start-activity --display`, hiding virtual IME popups from Display 0), `ImageReader` capture over `SharedMemory` (`PROT_READ`), and `InputManager` secondary-display touch & navigation (`back`/`home`/`recents`) routing.
+  - Strict mutual UID authentication (`VDisplayBinderProvider` allows only `SHELL_UID`/`ROOT_UID` registration; `HelperBinder` allows only `com.styx.host`/`SHELL_UID`/`ROOT_UID`) with zero root permissions and preserved lockscreen/`FLAG_SECURE` boundaries.
+- **Per-display Android observation isolation (`StyxAccessibilityService` / MCP contract)**:
+  - Isolates accessibility wait sequences per `displayId` (`screenEventsByDisplay`) so background display transitions no longer race physical screen events, and updates `PUBLIC-MCP-V1.json` with the 3 new Android tools.
+- **Previous `0.8.11` & `0.8.10` baseline**:
+  - Frozen-tab `connectOverCDP` timeout handling (`cdp_relay`), Chrome Extension `0.2.2` frozen-tab filtering, Native Messaging `read_line` cancel safety, 4-minute Host-side idle auto-park (`DEFAULT_IDLE_PARK_TIMEOUT = 240s`), Chrome Tab Group continuity across park/wake, layered Styx Tab Group cleanup, and CDP `targetId` normalization.
 
 All existing Gateway MCP tool names, Host identities, device pairings, browser
 profiles, and Android/Windows/macOS release signing identities remain unchanged.
