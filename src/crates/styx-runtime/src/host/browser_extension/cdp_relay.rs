@@ -456,7 +456,10 @@ impl BrowserExtensionBridge {
         };
         let Ok(Ok(listed)) = tokio::time::timeout(
             Duration::from_secs(3),
-            peer.call("tabs.list", json!({ "excludeIsolated": false })),
+            peer.call(
+                "tabs.list",
+                json!({ "excludeIsolated": false, "includeFrozen": true }),
+            ),
         )
         .await
         else {
@@ -514,7 +517,10 @@ impl BrowserExtensionBridge {
         };
         let Ok(Ok(listed)) = tokio::time::timeout(
             Duration::from_secs(3),
-            peer.call("tabs.list", json!({ "excludeIsolated": false })),
+            peer.call(
+                "tabs.list",
+                json!({ "excludeIsolated": false, "includeFrozen": true }),
+            ),
         )
         .await
         else {
@@ -1754,7 +1760,10 @@ async fn attach_tab(
             let mut target_info = info.get("targetInfo").cloned().unwrap_or_else(|| json!({}));
             // Normalize `targetId` to the page's current main frame ID so COOP/RenderFrameHost
             // swaps (`Page.getFrameTree().frameTree.frame.id`) match `targetInfo.targetId`.
-            if let Ok(Ok(ft)) = tokio::time::timeout(
+            // Wait up to 2s to verify the renderer process is responsive (catches Chrome frozen tabs
+            // where `debugger.attach` & `Target.getTargetInfo` succeed in the browser process,
+            // but renderer CDP commands hang indefinitely and would stall `connectOverCDP`).
+            let frame_tree = tokio::time::timeout(
                 Duration::from_secs(2),
                 peer.call(
                     "debugger.sendCommand",
@@ -1762,10 +1771,11 @@ async fn attach_tab(
                 ),
             )
             .await
-                && let Some(main_frame_id) = ft
-                    .pointer("/frameTree/frame/id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+            .map_err(|_| "tab_renderer_unresponsive".to_owned())??;
+            if let Some(main_frame_id) = frame_tree
+                .pointer("/frameTree/frame/id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 && let Some(obj) = target_info.as_object_mut()
             {
                 obj.insert("targetId".to_owned(), Value::String(main_frame_id.to_owned()));
@@ -1929,14 +1939,21 @@ async fn ensure_scope_tabs_ready(state: &Arc<Mutex<RelayState>>) -> Result<(), S
             color,
             session_key,
         } => {
-            let tab_ids = if existing_owned.is_empty() {
+            if !existing_owned.is_empty() {
+                for tab_id in existing_owned {
+                    if session_cancel.is_cancelled() {
+                        return Err("session_closed".to_owned());
+                    }
+                    let _ = attach_tab(state, tab_id).await;
+                }
+            } else {
                 let mut reattached_ids = Vec::new();
                 if let Some(ref key) = session_key
                     && let Some(gid) = peer.remembered_tab_group_id(key)
                 {
                     let listed_res = tokio::select! {
                         () = session_cancel.cancelled() => return Err("session_closed".to_owned()),
-                        res = peer.call("tabs.list", json!({ "excludeIsolated": false })) => res,
+                        res = peer.call("tabs.list", json!({ "excludeIsolated": false, "includeFrozen": true })) => res,
                     };
                     if let Ok(listed) = listed_res
                         && let Ok(tabs) = serde_json::from_value::<Vec<TabDescriptor>>(
@@ -1974,9 +1991,32 @@ async fn ensure_scope_tabs_ready(state: &Arc<Mutex<RelayState>>) -> Result<(), S
                         peer.forget_tab_group_id(key);
                     }
                 }
+                let mut reattached_ok = false;
                 if !reattached_ids.is_empty() {
-                    reattached_ids
-                } else {
+                    for &tab_id in &reattached_ids {
+                        if session_cancel.is_cancelled() {
+                            return Err("session_closed".to_owned());
+                        }
+                        let _ = attach_tab(state, tab_id).await;
+                    }
+                    if state.lock().await.tab_sessions.is_empty() {
+                        {
+                            let mut guard = state.lock().await;
+                            for &tab_id in &reattached_ids {
+                                guard.owned_tabs.remove(&tab_id);
+                                guard.known_tabs.remove(&tab_id);
+                            }
+                            guard.group_id = None;
+                        }
+                        peer.release_relay_tabs(relay_id, &reattached_ids);
+                        if let Some(ref key) = session_key {
+                            peer.forget_tab_group_id(key);
+                        }
+                    } else {
+                        reattached_ok = true;
+                    }
+                }
+                if !reattached_ok {
                     let created = tokio::select! {
                         () = session_cancel.cancelled() => return Err("session_closed".to_owned()),
                         res = peer.call(
@@ -2004,26 +2044,23 @@ async fn ensure_scope_tabs_ready(state: &Arc<Mutex<RelayState>>) -> Result<(), S
                         .get("groupId")
                         .and_then(Value::as_i64)
                         .unwrap_or(tab.group_id);
-                    let mut guard = state.lock().await;
-                    if guard.group_id.is_none() && returned_gid >= 0 {
-                        guard.group_id = Some(returned_gid);
-                        if let Some(ref key) = session_key {
-                            guard.peer.remember_tab_group_id(key, returned_gid);
+                    {
+                        let mut guard = state.lock().await;
+                        if guard.group_id.is_none() && returned_gid >= 0 {
+                            guard.group_id = Some(returned_gid);
+                            if let Some(ref key) = session_key {
+                                guard.peer.remember_tab_group_id(key, returned_gid);
+                            }
                         }
+                        guard.owned_tabs.insert(tab.id);
+                        guard.known_tabs.insert(tab.id, tab.clone());
+                        guard.peer.claim_tab(tab.id, relay_id, true);
                     }
-                    guard.owned_tabs.insert(tab.id);
-                    guard.known_tabs.insert(tab.id, tab.clone());
-                    guard.peer.claim_tab(tab.id, relay_id, true);
-                    vec![tab.id]
+                    if session_cancel.is_cancelled() {
+                        return Err("session_closed".to_owned());
+                    }
+                    let _ = attach_tab(state, tab.id).await;
                 }
-            } else {
-                existing_owned
-            };
-            for tab_id in tab_ids {
-                if session_cancel.is_cancelled() {
-                    return Err("session_closed".to_owned());
-                }
-                let _ = attach_tab(state, tab_id).await;
             }
         }
         CdpSessionScope::SharedExisting => {

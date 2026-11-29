@@ -4576,3 +4576,344 @@ async fn local_cdp_proxy_reuses_stable_tab_group_across_reconnects() {
     let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
     proxy.shutdown().await;
 }
+
+async fn connect_mock_extension(
+    state_dir: &std::path::Path,
+    bridge: &BrowserExtensionBridge,
+) -> (
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let (port, token) = read_bridge_endpoint(state_dir).unwrap();
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    write_half
+        .write_all(format!("{}\n", json!({ "type": "auth", "token": token })).as_bytes())
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["type"],
+        "auth_ok"
+    );
+    write_half
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "event": "extension.hello",
+                    "params": {
+                        "extensionId": EXTENSION_ID,
+                        "browser": "Chrome/158.0.0.0",
+                        "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                        "tabs": []
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if bridge.is_connected() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(bridge.is_connected());
+    (reader, write_half)
+}
+
+#[tokio::test]
+async fn shared_existing_detaches_and_skips_unresponsive_frozen_tab() {
+    let state_dir = private_dir();
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (mut reader, mut write_half) = connect_mock_extension(state_dir.path(), &bridge).await;
+
+    let detached_tabs = Arc::new(StdMutex::new(Vec::<i64>::new()));
+    let detached_ref = detached_tabs.clone();
+    let mock_ext = tokio::spawn(async move {
+        let mut buf = String::new();
+        while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
+            let msg: Value = serde_json::from_str(buf.trim()).unwrap();
+            buf.clear();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_owned();
+            let params = msg["params"].clone();
+            let reply = match method.as_str() {
+                "tabs.list" => json!({ "id": id, "result": { "tabs": [
+                    { "id": 101, "url": "https://healthy.example/", "title": "Healthy", "active": true },
+                    { "id": 102, "url": "https://frozen.example/", "title": "Frozen", "active": false }
+                ]}}),
+                "debugger.attach" => json!({ "id": id, "result": { "ok": true } }),
+                "debugger.detach" => {
+                    if let Some(tab_id) = params["tabId"].as_i64() {
+                        detached_ref.lock().unwrap().push(tab_id);
+                    }
+                    json!({ "id": id, "result": { "ok": true } })
+                }
+                "debugger.sendCommand" => {
+                    let tab_id = params["tabId"].as_i64().unwrap();
+                    let cdp_method = params["method"].as_str().unwrap();
+                    if tab_id == 102 && cdp_method == "Page.getFrameTree" {
+                        // Simulate a frozen tab whose renderer hangs on CDP commands.
+                        continue;
+                    }
+                    match cdp_method {
+                        "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                            "targetId": format!("target-{tab_id}"),
+                            "type": "page",
+                            "url": if tab_id == 101 { "https://healthy.example/" } else { "https://frozen.example/" }
+                        }}}),
+                        "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                            "frame": { "id": format!("target-{tab_id}") }
+                        }}}),
+                        _ => json!({ "id": id, "result": { "ok": true, "tabId": tab_id } }),
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            if write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let ws_url = bridge.open_cdp_session().unwrap();
+    let mut ws = ws_connect(&ws_url).await.unwrap();
+    ws.send(Message::Text(
+        json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut attached_targets = Vec::new();
+    let mut tab101_session = None;
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["method"] == "Target.attachedToTarget" {
+            let tid = msg["params"]["targetInfo"]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if tid == "target-101" {
+                tab101_session = msg["params"]["sessionId"].as_str().map(str::to_owned);
+            }
+            attached_targets.push(tid);
+        } else if msg["id"] == 1 {
+            break;
+        }
+    }
+
+    assert_eq!(attached_targets, vec!["target-101".to_owned()]);
+    assert!(
+        detached_tabs.lock().unwrap().contains(&102),
+        "frozen tab 102 must be detached after Page.getFrameTree timeout"
+    );
+
+    let sid = tab101_session.expect("tab 101 session");
+    ws.send(Message::Text(
+        json!({"id": 2, "sessionId": sid, "method": "Page.enable"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 2 {
+            assert_eq!(msg["result"]["tabId"], 101);
+            break;
+        }
+    }
+
+    ws.close(None).await.unwrap();
+    bridge.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
+}
+
+#[tokio::test]
+async fn tab_group_wake_falls_back_to_fresh_tab_if_remembered_tab_is_unresponsive() {
+    let state_dir = private_dir();
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (mut reader, mut write_half) = connect_mock_extension(state_dir.path(), &bridge).await;
+
+    let freeze_201 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freeze_ref = freeze_201.clone();
+    let recorded = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let recorded_ref = recorded.clone();
+    let next_tab_id = Arc::new(std::sync::atomic::AtomicI64::new(201));
+    let next_group_id = Arc::new(std::sync::atomic::AtomicI64::new(77));
+    let mock_tabs = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let mock_tabs_ref = mock_tabs.clone();
+
+    let mock_ext = tokio::spawn(async move {
+        let mut buf = String::new();
+        while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
+            let msg: Value = serde_json::from_str(buf.trim()).unwrap();
+            buf.clear();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_owned();
+            let params = msg["params"].clone();
+            recorded_ref
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            let reply = match method.as_str() {
+                "tabs.create" => {
+                    let tab_id = next_tab_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let group_id = next_group_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tab = json!({
+                        "id": tab_id,
+                        "url": "about:blank",
+                        "title": "",
+                        "active": false,
+                        "groupId": group_id,
+                        "isolated": true,
+                    });
+                    mock_tabs_ref.lock().unwrap().push(tab.clone());
+                    json!({ "id": id, "result": { "tab": tab, "groupId": group_id } })
+                }
+                "tabs.list" => {
+                    let tabs = mock_tabs_ref.lock().unwrap().clone();
+                    json!({ "id": id, "result": { "tabs": tabs } })
+                }
+                "debugger.attach" | "debugger.detach" | "tabGroups.collapse" => {
+                    json!({ "id": id, "result": { "ok": true } })
+                }
+                "debugger.sendCommand" => {
+                    let tab_id = params["tabId"].as_i64().unwrap();
+                    let cdp_method = params["method"].as_str().unwrap();
+                    if tab_id == 201
+                        && cdp_method == "Page.getFrameTree"
+                        && freeze_ref.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    match cdp_method {
+                        "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                            "targetId": format!("target-{tab_id}"),
+                            "type": "page",
+                            "url": "about:blank"
+                        }}}),
+                        "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                            "frame": { "id": format!("target-{tab_id}") }
+                        }}}),
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            if write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let scope = CdpSessionScope::TabGroup {
+        title: "Styx · 1".into(),
+        color: "blue".into(),
+        session_key: Some("bg-frozen-wake".into()),
+    };
+
+    // Session 1: creates tab 201 in group 77, then closes.
+    let ws1_url = bridge.open_cdp_session_with_scope(scope.clone()).unwrap();
+    let mut ws1 = ws_connect(&ws1_url).await.unwrap();
+    ws1.send(Message::Text(
+        json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 1 {
+            break;
+        }
+    }
+    ws1.close(None).await.unwrap();
+    drop(ws1);
+    for _ in 0..50 {
+        if recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "debugger.detach" && p["tabId"] == 201)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Freeze tab 201 before waking the remembered TabGroup.
+    freeze_201.store(true, std::sync::atomic::Ordering::SeqCst);
+    let offset = recorded.lock().unwrap().len();
+    let ws2_url = bridge.open_cdp_session_with_scope(scope).unwrap();
+    let mut ws2 = ws_connect(&ws2_url).await.unwrap();
+    ws2.send(Message::Text(
+        json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut attached_targets = Vec::new();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["method"] == "Target.attachedToTarget" {
+            attached_targets.push(
+                msg["params"]["targetInfo"]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        } else if msg["id"] == 1 {
+            break;
+        }
+    }
+
+    assert_eq!(attached_targets, vec!["target-202".to_owned()]);
+    let calls_after = recorded.lock().unwrap()[offset..].to_vec();
+    assert!(
+        calls_after
+            .iter()
+            .any(|(m, p)| m == "tabs.list" && p["includeFrozen"] == true),
+        "TabGroup wake lookup should pass includeFrozen: true: {calls_after:?}"
+    );
+    assert!(
+        calls_after
+            .iter()
+            .any(|(m, p)| m == "debugger.detach" && p["tabId"] == 201),
+        "frozen remembered tab 201 must be detached: {calls_after:?}"
+    );
+    assert!(
+        calls_after.iter().any(|(m, _)| m == "tabs.create"),
+        "expected fallback tabs.create when remembered tab 201 was unresponsive: {calls_after:?}"
+    );
+
+    ws2.close(None).await.unwrap();
+    bridge.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
+}

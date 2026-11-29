@@ -414,3 +414,65 @@ test('tabGroups.collapse and popup getStatus/closeStyxTabs manage Styx Tab Group
   assert.equal(fake.attached.has(newTabId), false);
   assert.deepEqual(tabsList.map(t => t.id), [1]);
 });
+
+test('frozen tabs are filtered from hello and SharedExisting list but allowed with includeFrozen and announced on unfreeze', async () => {
+  const code = fs.readFileSync(path.join(dir, 'background.js'), 'utf8');
+  const tabsList = [
+    { id: 1, url: 'https://active.example/', title: 'Active', active: true, windowId: 1, groupId: -1, frozen: false, discarded: false },
+    { id: 2, url: 'https://frozen-personal.example/', title: 'Frozen Personal', active: false, windowId: 1, groupId: -1, frozen: true, discarded: false },
+    { id: 3, url: 'https://frozen-styx.example/', title: 'Frozen Styx', active: false, windowId: 1, groupId: 77, frozen: true, discarded: false },
+  ];
+  const fake = createFakeChrome(tabsList);
+
+  const sandbox = {
+    globalThis: null,
+    chrome: undefined,
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' },
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  const controller = sandbox.__styxExtensionTools.createExtensionController(fake.chrome, {
+    userAgent: sandbox.navigator.userAgent,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  controller.registerListeners();
+  controller.ensureConnected();
+  fake.emitPort({ type: 'bridge.status', hostConnected: true });
+  await new Promise(r => setImmediate(r));
+
+  const hello = fake.posted.find(m => m.event === 'extension.hello');
+  assert.ok(hello);
+  assert.deepEqual(hello.params.tabs.map(t => t.id), [1]);
+
+  fake.emitPort({ id: 100, method: 'tabs.list', params: { excludeIsolated: true } });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(JSON.parse(JSON.stringify(fake.posted.at(-1))).result.tabs.map(t => t.id), [1]);
+
+  fake.emitPort({ id: 101, method: 'tabs.list', params: { excludeIsolated: false, includeFrozen: true } });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(JSON.parse(JSON.stringify(fake.posted.at(-1))).result.tabs.map(t => t.id), [1, 2, 3]);
+
+  // Frozen created tab or updated frozen tab must not be announced prematurely.
+  for (const cb of fake.listeners.tabCreated) {
+    cb({ id: 4, url: 'https://new-frozen.example/', title: 'New Frozen', active: false, windowId: 1, groupId: -1, frozen: true, discarded: false });
+  }
+  for (const cb of fake.listeners.tabUpdated) {
+    cb(2, { title: 'Frozen Personal' }, tabsList[1]);
+  }
+  assert.equal(fake.posted.some(m => m.event === 'chrome.tabs.onCreated'), false);
+  assert.equal(fake.posted.some(m => m.event === 'chrome.tabs.onUpdated'), false);
+
+  // When Chrome unfreezes tab 2 (`changeInfo.frozen === false`), it is announced.
+  tabsList[1].frozen = false;
+  for (const cb of fake.listeners.tabUpdated) {
+    cb(2, { frozen: false }, tabsList[1]);
+  }
+  const unfrozenEvent = fake.posted.find(m => m.event === 'chrome.tabs.onUpdated');
+  assert.ok(unfrozenEvent);
+  assert.equal(unfrozenEvent.params[0].id, 2);
+  assert.equal(unfrozenEvent.params[0].url, 'https://frozen-personal.example/');
+});
