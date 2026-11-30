@@ -144,6 +144,14 @@ function createFakeChrome(tabsList) {
       onEvent: { addListener: cb => listeners.debuggerEvent.push(cb) },
       onDetach: { addListener: cb => listeners.debuggerDetach.push(cb) },
     },
+    downloads: {
+      onCreated: { addListener: cb => (listeners.downloadCreated ??= []).push(cb) },
+      onDeterminingFilename: { addListener: cb => (listeners.downloadDetermining ??= []).push(cb) },
+      onChanged: { addListener: cb => (listeners.downloadChanged ??= []).push(cb) },
+      async search(query) {
+        return listeners._downloadItems?.filter(item => item.id === query?.id) ?? [];
+      },
+    },
     alarms: {
       create() {},
       onAlarm: { addListener: cb => listeners.alarm.push(cb) },
@@ -176,7 +184,7 @@ test('manifest has deterministic extension ID, minimal permissions, and icons ex
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(computeExtensionIdFromKey(manifest.key), EXPECTED_EXTENSION_ID);
-  assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'tabGroups', 'nativeMessaging', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'tabGroups', 'downloads', 'nativeMessaging', 'alarms']);
   for (const rel of ['icons/icon16.png', 'icons/icon48.png', 'icons/icon128.png', 'popup.html', 'popup.js', 'background.js']) {
     assert.ok(fs.existsSync(path.join(dir, rel)), `missing ${rel}`);
   }
@@ -475,4 +483,73 @@ test('frozen tabs are filtered from hello and SharedExisting list but allowed wi
   assert.ok(unfrozenEvent);
   assert.equal(unfrozenEvent.params[0].id, 2);
   assert.equal(unfrozenEvent.params[0].url, 'https://frozen-personal.example/');
+});
+
+test('detach and disconnect reset Page.setInterceptFileChooserDialog and downloads forward only while attached', async () => {
+  const code = fs.readFileSync(path.join(dir, 'background.js'), 'utf8');
+  const fake = createFakeChrome([
+    { id: 7, url: 'https://example.com/upload', title: 'Upload', active: true, windowId: 1 },
+  ]);
+  const sandbox = {
+    globalThis: null,
+    chrome: undefined,
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' },
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  const controller = sandbox.__styxExtensionTools.createExtensionController(fake.chrome, {
+    userAgent: sandbox.navigator.userAgent,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  controller.registerListeners();
+  controller.ensureConnected();
+  fake.emitPort({ type: 'bridge.status', hostConnected: true });
+  await new Promise(r => setImmediate(r));
+
+  // Unattached download is ignored so normal personal browsing never leaks to Host.
+  for (const cb of fake.listeners.downloadCreated) {
+    cb({ id: 90, url: 'https://personal.example/file.zip', filename: '/tmp/file.zip', state: 'in_progress' });
+  }
+  assert.equal(fake.posted.some(m => m.event === 'chrome.downloads.onCreated'), false);
+
+  // Attach tab 7, then receive download events -> forwarded with search lookup.
+  fake.emitPort({ id: 1, method: 'debugger.attach', params: { tabId: 7 } });
+  await new Promise(r => setImmediate(r));
+  fake.listeners._downloadItems = [{
+    id: 91,
+    finalUrl: 'http://127.0.0.1/dl.txt',
+    filename: '/tmp/downloads/dl.txt',
+    totalBytes: 12,
+    bytesReceived: 12,
+    state: 'complete',
+  }];
+  let suggestCalled = false;
+  for (const cb of fake.listeners.downloadDetermining) {
+    cb({ id: 91, finalUrl: 'http://127.0.0.1/dl.txt', filename: 'dl.txt', totalBytes: 12, bytesReceived: 0, state: 'in_progress' }, () => {
+      suggestCalled = true;
+    });
+  }
+  assert.equal(suggestCalled, true);
+  assert.equal(fake.posted.some(m => m.event === 'chrome.downloads.onDeterminingFilename'), true);
+  for (const cb of fake.listeners.downloadChanged) {
+    cb({ id: 91, state: { current: 'complete' } });
+  }
+  await new Promise(r => setImmediate(r));
+  const changed = fake.posted.find(m => m.event === 'chrome.downloads.onChanged');
+  assert.ok(changed);
+  assert.equal(changed.params[0].filename, '/tmp/downloads/dl.txt');
+
+  // Disconnect resets file chooser interception before debugger.detach.
+  fake.emitDisconnect('bridge exited');
+  await new Promise(r => setImmediate(r));
+  const resetCmd = fake.sentCommands.find(
+    cmd => cmd.target?.tabId === 7 && cmd.method === 'Page.setInterceptFileChooserDialog',
+  );
+  assert.ok(resetCmd, 'expected Page.setInterceptFileChooserDialog reset on disconnect');
+  assert.deepEqual(JSON.parse(JSON.stringify(resetCmd.params)), { enabled: false });
+  assert.equal(fake.attached.has(7), false);
 });

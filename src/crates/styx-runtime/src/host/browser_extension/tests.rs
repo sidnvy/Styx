@@ -4917,3 +4917,780 @@ async fn tab_group_wake_falls_back_to_fresh_tab_if_remembered_tab_is_unresponsiv
     bridge.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
 }
+
+#[tokio::test]
+async fn cdp_relay_rejects_oversized_outbound_without_breaking_session() {
+    let state_dir = private_dir();
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (mut reader, mut write_half) = connect_mock_extension(state_dir.path(), &bridge).await;
+
+    let mock_ext = tokio::spawn(async move {
+        let mut buf = String::new();
+        while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
+            let msg: Value = serde_json::from_str(buf.trim()).unwrap();
+            buf.clear();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_owned();
+            let params = msg["params"].clone();
+            let reply = match method.as_str() {
+                "tabs.list" => json!({ "id": id, "result": { "tabs": [
+                    { "id": 101, "url": "https://user.example/", "title": "User", "active": true }
+                ]}}),
+                "debugger.attach" | "debugger.detach" => {
+                    json!({ "id": id, "result": { "ok": true } })
+                }
+                "debugger.sendCommand" => {
+                    let tab_id = params["tabId"].as_i64().unwrap();
+                    match params["method"].as_str().unwrap() {
+                        "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                            "targetId": format!("target-{tab_id}"),
+                            "type": "page",
+                            "url": "https://user.example/"
+                        }}}),
+                        "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                            "frame": { "id": format!("target-{tab_id}") }
+                        }}}),
+                        "Runtime.evaluate" => {
+                            json!({ "id": id, "result": { "result": { "value": "still-alive" } } })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            if write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    assert!(
+        native_host::oversized_outbound_error_frame(r#"{"id":42,"method":"x"}"#)
+            .unwrap()
+            .contains("native_messaging_outbound_too_large")
+    );
+    assert!(native_host::oversized_outbound_error_frame(r#"{"event":"x"}"#).is_none());
+
+    let ws_url = bridge
+        .open_cdp_session_with_scope(CdpSessionScope::SharedExisting)
+        .unwrap();
+    let mut ws = ws_connect(&ws_url).await.unwrap();
+    ws.send(Message::Text(
+        json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut sid = None;
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["method"] == "Target.attachedToTarget" {
+            sid = msg["params"]["sessionId"].as_str().map(str::to_owned);
+        } else if msg["id"] == 1 {
+            break;
+        }
+    }
+    let sid = sid.expect("attached sessionId");
+
+    let huge = "x".repeat(native_host::MAX_OUTBOUND_TO_CHROME + 1024);
+    ws.send(Message::Text(
+        json!({
+            "id": 2,
+            "sessionId": sid,
+            "method": "Runtime.callFunctionOn",
+            "params": { "functionDeclaration": huge }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 2 {
+            assert_eq!(
+                msg["error"]["message"],
+                "native_messaging_outbound_too_large"
+            );
+            break;
+        }
+    }
+
+    // Bridge and tab session remain completely intact for subsequent CDP calls.
+    ws.send(Message::Text(
+        json!({
+            "id": 3,
+            "sessionId": sid,
+            "method": "Runtime.evaluate",
+            "params": { "expression": "'alive'" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["result"]["value"], "still-alive");
+            break;
+        }
+    }
+
+    ws.close(None).await.unwrap();
+    bridge.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
+}
+
+#[tokio::test]
+async fn cdp_relay_resets_file_chooser_absorbs_passive_focus_and_bridges_downloads() {
+    let state_dir = private_dir();
+    let dl_src_dir = private_dir();
+    let dl_out_dir = private_dir();
+    let dl_src = dl_src_dir.path().join("synthetic.bin");
+    std::fs::write(&dl_src, b"synthetic-download-payload-42").unwrap();
+
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (mut reader, mut write_half) = connect_mock_extension(state_dir.path(), &bridge).await;
+    let (ext_ev_tx, mut ext_ev_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let recorded = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let recorded_ref = recorded.clone();
+    let mock_ext = tokio::spawn(async move {
+        let mut buf = String::new();
+        loop {
+            tokio::select! {
+                ev = ext_ev_rx.recv() => {
+                    let Some(line) = ev else { break };
+                    if write_half.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                read_res = reader.read_line(&mut buf) => {
+                    if read_res.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: Value = serde_json::from_str(buf.trim()).unwrap();
+                    buf.clear();
+                    let id = msg["id"].as_u64().unwrap();
+                    let method = msg["method"].as_str().unwrap().to_owned();
+                    let params = msg["params"].clone();
+                    recorded_ref.lock().unwrap().push((method.clone(), params.clone()));
+                    let reply = match method.as_str() {
+                        "tabs.list" => json!({ "id": id, "result": { "tabs": [
+                            { "id": 101, "url": "https://user.example/", "title": "User", "active": true }
+                        ]}}),
+                        "debugger.attach" | "debugger.detach" => json!({ "id": id, "result": { "ok": true } }),
+                        "debugger.sendCommand" => {
+                            let tab_id = params["tabId"].as_i64().unwrap();
+                            match params["method"].as_str().unwrap() {
+                                "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                                    "targetId": format!("target-{tab_id}"),
+                                    "type": "page",
+                                    "url": "https://user.example/"
+                                }}}),
+                                "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                                    "frame": { "id": format!("target-{tab_id}") }
+                                }}}),
+                                _ => json!({ "id": id, "result": {} }),
+                            }
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if write_half.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let ws_url = bridge
+        .open_cdp_session_with_scope(CdpSessionScope::SharedExisting)
+        .unwrap();
+    let mut ws = ws_connect(&ws_url).await.unwrap();
+
+    // Configure downloadPath via root CDP Browser.setDownloadBehavior.
+    ws.send(Message::Text(
+        json!({
+            "id": 1,
+            "method": "Browser.setDownloadBehavior",
+            "params": {
+                "behavior": "allowAndName",
+                "downloadPath": dl_out_dir.path().to_str().unwrap(),
+                "eventsEnabled": true
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 1 {
+            assert_eq!(msg["result"], json!({}));
+            break;
+        }
+    }
+
+    ws.send(Message::Text(
+        json!({"id": 2, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut sid = None;
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["method"] == "Target.attachedToTarget" {
+            sid = msg["params"]["sessionId"].as_str().map(str::to_owned);
+        } else if msg["id"] == 2 {
+            break;
+        }
+    }
+    let sid = sid.expect("attached sessionId");
+
+    // Passive focus emulation on SharedExisting tab must be absorbed without calling debugger.sendCommand.
+    ws.send(Message::Text(
+        json!({
+            "id": 3,
+            "sessionId": sid,
+            "method": "Emulation.setFocusEmulationEnabled",
+            "params": { "enabled": true }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"], json!({}));
+            break;
+        }
+    }
+    assert!(
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "debugger.sendCommand"
+                && p["method"] == "Emulation.setFocusEmulationEnabled"),
+        "passive SharedExisting attach must absorb Emulation.setFocusEmulationEnabled"
+    );
+
+    // Enable file chooser interception and mark active tab via Runtime.evaluate without resetting it.
+    ws.send(Message::Text(
+        json!({
+            "id": 4,
+            "sessionId": sid,
+            "method": "Page.setInterceptFileChooserDialog",
+            "params": { "enabled": true }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 4 {
+            break;
+        }
+    }
+    ws.send(Message::Text(
+        json!({
+            "id": 5,
+            "sessionId": sid,
+            "method": "Runtime.evaluate",
+            "params": { "expression": "1+1" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if msg["id"] == 5 {
+            break;
+        }
+    }
+
+    // Emit chrome.downloads events -> relay emits Browser.downloadWillBegin + copies file + emits Browser.downloadProgress.
+    ext_ev_tx
+        .send(format!(
+            "{}\n",
+            json!({
+                "event": "chrome.downloads.onDeterminingFilename",
+                "params": [{
+                    "id": 77,
+                    "url": "http://127.0.0.1/synthetic.bin",
+                    "filename": dl_src.to_str().unwrap(),
+                    "totalBytes": 29,
+                    "bytesReceived": 0,
+                    "state": "in_progress"
+                }]
+            })
+        ))
+        .unwrap();
+    ext_ev_tx
+        .send(format!(
+            "{}\n",
+            json!({
+                "event": "chrome.downloads.onChanged",
+                "params": [{
+                    "id": 77,
+                    "url": "http://127.0.0.1/synthetic.bin",
+                    "filename": dl_src.to_str().unwrap(),
+                    "state": "complete",
+                    "totalBytes": 29,
+                    "bytesReceived": 29
+                }]
+            })
+        ))
+        .unwrap();
+
+    let mut saw_begin = false;
+    let mut saw_complete = false;
+    while !(saw_begin && saw_complete) {
+        let msg: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        if msg["method"] == "Browser.downloadWillBegin" {
+            assert_eq!(msg["params"]["frameId"], "target-101");
+            assert_eq!(msg["params"]["guid"], "ext-dl-77");
+            assert_eq!(msg["params"]["suggestedFilename"], "synthetic.bin");
+            saw_begin = true;
+        } else if msg["method"] == "Browser.downloadProgress" {
+            assert_eq!(msg["params"]["guid"], "ext-dl-77");
+            assert_eq!(msg["params"]["state"], "completed");
+            saw_complete = true;
+        }
+    }
+    assert_eq!(
+        std::fs::read(dl_out_dir.path().join("ext-dl-77")).unwrap(),
+        b"synthetic-download-payload-42"
+    );
+
+    // Close session cleanly -> relay must reset Page.setInterceptFileChooserDialog({ enabled: false }) before debugger.detach.
+    ws.close(None).await.unwrap();
+    drop(ws);
+    for _ in 0..50 {
+        if recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "debugger.detach")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let rec = recorded.lock().unwrap();
+        let fc_reset_idx = rec.iter().position(|(m, p)| {
+            m == "debugger.sendCommand"
+                && p["method"] == "Page.setInterceptFileChooserDialog"
+                && p["params"]["enabled"] == false
+        });
+        let detach_idx = rec.iter().position(|(m, _)| m == "debugger.detach");
+        assert!(
+            fc_reset_idx.is_some() && detach_idx.is_some() && fc_reset_idx < detach_idx,
+            "expected file chooser interception reset before debugger.detach: {rec:?}"
+        );
+    }
+
+    bridge.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), mock_ext).await;
+}
+
+#[tokio::test]
+#[ignore = "requires built styx binary, real Chromium (--load-extension), Node 22 and @playwright/mcp node_modules via STYX_TEST_* env vars"]
+async fn real_chromium_upload_download_timeout_and_recovery_e2e() {
+    use tokio::io::AsyncReadExt;
+    use tokio_util::sync::CancellationToken;
+
+    let styx_bin = PathBuf::from(std::env::var_os("STYX_TEST_BIN").expect("STYX_TEST_BIN"));
+    let chrome_bin = PathBuf::from(std::env::var_os("STYX_TEST_CHROME").expect("STYX_TEST_CHROME"));
+    let node22_bin = PathBuf::from(std::env::var_os("STYX_TEST_NODE22").expect("STYX_TEST_NODE22"));
+    let node_modules =
+        PathBuf::from(std::env::var_os("STYX_TEST_NODE_MODULES").expect("STYX_TEST_NODE_MODULES"));
+
+    let root = private_dir();
+    let state_dir = root.path().join("host-state");
+    let xdg_dir = root.path().join("xdg");
+    let user_data_dir = root.path().join("chrome-profile");
+    let worker_stage = root.path().join("worker-stage");
+    let workspace_dir = root.path().join("workspace");
+    let output_dir = root.path().join("output");
+    let denied_dir = root.path().join("outside-denied");
+    for d in [
+        &state_dir,
+        &xdg_dir,
+        &user_data_dir,
+        &worker_stage,
+        &workspace_dir,
+        &output_dir,
+        &denied_dir,
+    ] {
+        ensure_private_dir(d).unwrap();
+    }
+
+    let big_upload = workspace_dir.join("big-1.5mb.bin");
+    std::fs::write(&big_upload, vec![b'S'; 1_600_000]).unwrap();
+    let denied_upload = denied_dir.join("secret-outside.txt");
+    std::fs::write(&denied_upload, b"outside-root").unwrap();
+
+    let nm_dirs = vec![
+        (user_data_dir.join("NativeMessagingHosts"), true),
+        (xdg_dir.join("chromium/NativeMessagingHosts"), true),
+        (xdg_dir.join("google-chrome/NativeMessagingHosts"), true),
+    ];
+    install_with_manifest_dirs(&state_dir, &styx_bin, &nm_dirs).unwrap();
+
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_stop = CancellationToken::new();
+    let http_cancel = http_stop.clone();
+    let http_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = http_cancel.cancelled() => break,
+                accepted = http_listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let resp = if path == "/download/synthetic-report.txt" {
+                            let body = b"styx-synthetic-download-verify-0812";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"synthetic-report.txt\"\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                std::str::from_utf8(body).unwrap()
+                            )
+                        } else if path == "/deep" {
+                            let mut nested = String::from("<p>Deep Target Marker 0812</p>");
+                            for i in 0..24 {
+                                nested = format!("<div data-depth=\"{i}\">{nested}</div>");
+                            }
+                            let body = format!("<!doctype html><html><head><title>Deep Page</title></head><body><h1>Root Marker</h1>{nested}</body></html>");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            let body = "<!doctype html><html><head><title>E2E Fixture</title></head><body>\
+                                <h1>Upload Download Test</h1>\
+                                <input id=\"file-input\" type=\"file\" onchange=\"const f=this.files&&this.files[0];document.getElementById('upload-status').textContent=f?(f.name+':'+f.size):'cleared';\" />\
+                                <p id=\"upload-status\">none</p>\
+                                <button id=\"chooser-btn\" type=\"button\" onclick=\"document.getElementById('file-input').click()\">Open Picker</button>\
+                                <a id=\"dl-link\" href=\"/download/synthetic-report.txt\" download=\"synthetic-report.txt\">Download Synthetic</a>\
+                                <div style=\"height:2600px\"></div>\
+                                <button id=\"far-btn\" type=\"button\" onclick=\"document.getElementById('far-status').textContent='Far Clicked OK'\">Far Click</button>\
+                                <p id=\"far-status\">far-pending</p>\
+                                <button id=\"manual-btn\" type=\"button\" onclick=\"document.getElementById('manual-status').textContent='Manual Click OK'\">Manual Check</button>\
+                                <p id=\"manual-status\">manual-pending</p>\
+                                </body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let bridge = BrowserExtensionBridge::start(&state_dir).await.unwrap();
+    struct ChromeGuard(Option<std::process::Child>);
+    impl Drop for ChromeGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let ext_dir_str = extension_dir(&state_dir).to_string_lossy().into_owned();
+    let mut chrome_cmd = std::process::Command::new(&chrome_bin);
+    chrome_cmd
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg(format!("--load-extension={ext_dir_str}"))
+        .arg(format!("--disable-extensions-except={ext_dir_str}"))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg(format!("http://127.0.0.1:{http_port}/"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut chrome_guard = ChromeGuard(Some(chrome_cmd.spawn().expect("spawn chromium")));
+
+    for _ in 0..200 {
+        if bridge.is_connected() {
+            break;
+        }
+        assert!(
+            chrome_guard
+                .0
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "Chromium exited prematurely"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bridge.is_connected(), "extension did not connect");
+
+    let worker_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers/browser-worker");
+    std::fs::copy(
+        worker_src.join("worker.mjs"),
+        worker_stage.join("worker.mjs"),
+    )
+    .unwrap();
+    std::fs::copy(
+        worker_src.join("config.mjs"),
+        worker_stage.join("config.mjs"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&node_modules, worker_stage.join("node_modules")).unwrap();
+
+    let cdp1 = bridge
+        .open_cdp_session_with_scope(CdpSessionScope::SharedExisting)
+        .unwrap();
+    let cdp2 = bridge
+        .open_cdp_session_with_scope(CdpSessionScope::SharedExisting)
+        .unwrap();
+    let cfg1 = root.path().join("worker1.json");
+    let cfg2 = root.path().join("worker2.json");
+    for (cfg, ws_url) in [(&cfg1, &cdp1), (&cfg2, &cdp2)] {
+        std::fs::write(
+            cfg,
+            json!({
+                "schema": 1,
+                "output_dir": output_dir.to_str().unwrap(),
+                "workspace_dir": workspace_dir.to_str().unwrap(),
+                "cdp_endpoint": ws_url,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    let driver_script = worker_stage.join("e2e-driver.mjs");
+    std::fs::write(
+        &driver_script,
+        r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const stageDir = process.env.STYX_STAGE_DIR;
+const cfg1 = process.env.STYX_CFG1;
+const cfg2 = process.env.STYX_CFG2;
+const bigUpload = process.env.STYX_BIG_UPLOAD;
+const deniedUpload = process.env.STYX_DENIED_UPLOAD;
+const outputDir = process.env.STYX_OUTPUT_DIR;
+const baseUrl = process.env.STYX_E2E_BASE_URL;
+
+const textOf = res => (res.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+const findRef = (snap, role, label) =>
+  snap.match(new RegExp(`${role} "${label}"(?: \\[[^\\]]+\\])* \\[ref=([^\\]]+)\\]`))?.[1];
+
+async function startWorker(cfg) {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(stageDir, 'worker.mjs'), '--config', cfg],
+    stderr: 'pipe',
+  });
+  let stderr = '';
+  transport.stderr.on('data', d => { stderr += d.toString(); });
+  const client = new Client({ name: 'styx-e2e-driver', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+  } catch (err) {
+    throw new Error(`worker connect failed: ${err?.message || err}\nstderr=${stderr}`);
+  }
+  return {
+    client,
+    stderr: () => stderr,
+    async call(name, args = {}) {
+      const res = await client.callTool({ name, arguments: args }, undefined, { timeout: 35000 });
+      assert.notEqual(res.isError, true, `${name} failed: ${textOf(res)}\nstderr=${stderr}`);
+      return res;
+    },
+    async callExpectErr(name, args = {}) {
+      return await client.callTool({ name, arguments: args }, undefined, { timeout: 35000 });
+    },
+  };
+}
+
+const w1 = await startWorker(cfg1);
+try {
+  // 1. Bounded snapshot & off-viewport click
+  const snap0 = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  assert.match(snap0, /Open Picker/, snap0);
+
+  const farRef = findRef(snap0, 'button', 'Far Click');
+  assert.ok(farRef, `missing Far Click ref in ${snap0}`);
+  await w1.call('browser_click', { target: farRef });
+  const snapFar = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  assert.match(snapFar, /Far Clicked OK/, snapFar);
+
+  // 2. Permission denied outside allowed roots -> non-fatal
+  const snapForChooser = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  const pickerRef = findRef(snapForChooser, 'button', 'Open Picker');
+  assert.ok(pickerRef, `missing pickerRef in ${snapForChooser}`);
+  await w1.call('browser_click', { target: pickerRef });
+  const deniedRes = await w1.callExpectErr('browser_file_upload', { paths: [deniedUpload] });
+  assert.equal(deniedRes.isError, true, `expected denied upload error, got ${textOf(deniedRes)}`);
+
+  // Cancel chooser cleanly
+  await w1.call('browser_file_upload', {});
+
+  // 3. >1.5 MiB upload succeeds without breaking 1 MiB Native Messaging bridge
+  const snapPreBig = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  const pickerRef2 = findRef(snapPreBig, 'button', 'Open Picker');
+  assert.ok(pickerRef2, `missing pickerRef2 in: ${snapPreBig}`);
+  await w1.call('browser_click', { target: pickerRef2 });
+  await w1.call('browser_file_upload', { paths: [bigUpload] });
+  const snapPostBig = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  assert.match(snapPostBig, /big-1\.5mb\.bin:1600000/, `missing upload status: ${snapPostBig}`);
+
+  // 4. Real download lands in output_dir with exact bytes
+  const dlRef = findRef(snapPostBig, 'link', 'Download Synthetic');
+  assert.ok(dlRef, `missing Download Synthetic ref in ${snapPostBig}`);
+  const dlRes = textOf(await w1.call('browser_click', { target: dlRef }));
+  const outFiles = fs.readdirSync(outputDir);
+  const matched = outFiles.find(name => name.includes('synthetic-report'));
+  assert.ok(matched, `expected downloaded file in ${outputDir}, got ${JSON.stringify(outFiles)}; dlRes=${dlRes}`);
+  assert.equal(fs.readFileSync(path.join(outputDir, matched), 'utf8'), 'styx-synthetic-download-verify-0812');
+
+  // 5. Deep page bounded snapshot + browser_find
+  await w1.call('browser_navigate', { url: `${baseUrl}/deep` });
+  const deepSnap = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  assert.match(deepSnap, /Root Marker/);
+  const findRes = textOf(await w1.call('browser_find', { text: 'Deep Target Marker 0812' }));
+  assert.match(findRes, /Deep Target Marker 0812/, findRes);
+  await w1.call('browser_navigate', { url: `${baseUrl}/` });
+
+  // 6. Arm file chooser again and abruptly terminate w1 WITHOUT calling browser_close
+  const snapRearm = textOf(await w1.call('browser_snapshot', { depth: 16 }));
+  const pickerRef3 = findRef(snapRearm, 'button', 'Open Picker');
+  assert.ok(pickerRef3, `missing pickerRef3 in ${snapRearm}`);
+  await w1.call('browser_click', { target: pickerRef3 });
+} finally {
+  await w1.client.close();
+}
+
+// Allow relay session detach cleanup (file chooser reset + debugger.detach) to complete.
+await new Promise(r => setTimeout(r, 400));
+
+// 7. Reconnect w2 to the SAME running Chrome + Extension without reload/restart
+const w2 = await startWorker(cfg2);
+try {
+  const snap2 = textOf(await w2.call('browser_snapshot', { depth: 16 }));
+  const manualRef = findRef(snap2, 'button', 'Manual Check');
+  assert.ok(manualRef, `missing Manual Check ref after reconnect: ${snap2}`);
+  await w2.call('browser_click', { target: manualRef });
+  const snapAfter = textOf(await w2.call('browser_snapshot', { depth: 16 }));
+  assert.match(snapAfter, /Manual Click OK/);
+  await w2.call('browser_close');
+} finally {
+  await w2.client.close().catch(() => {});
+}
+console.log('E2E_UPLOAD_DOWNLOAD_RECOVERY_OK');
+"#,
+    )
+    .unwrap();
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::process::Command::new(&node22_bin)
+            .arg(&driver_script)
+            .env("STYX_STAGE_DIR", &worker_stage)
+            .env("STYX_CFG1", &cfg1)
+            .env("STYX_CFG2", &cfg2)
+            .env("STYX_BIG_UPLOAD", &big_upload)
+            .env("STYX_DENIED_UPLOAD", &denied_upload)
+            .env("STYX_OUTPUT_DIR", &output_dir)
+            .env("STYX_E2E_BASE_URL", format!("http://127.0.0.1:{http_port}"))
+            .output(),
+    )
+    .await
+    .expect("e2e driver timed out")
+    .expect("spawn e2e driver");
+
+    assert!(
+        output.status.success(),
+        "e2e driver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("E2E_UPLOAD_DOWNLOAD_RECOVERY_OK"),
+        "missing success marker: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        chrome_guard
+            .0
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none(),
+        "Chrome must remain alive after worker disconnect/reconnect cycle"
+    );
+
+    http_stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), http_task).await;
+    bridge.shutdown().await;
+}

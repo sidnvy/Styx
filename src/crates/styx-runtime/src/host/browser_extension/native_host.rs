@@ -15,7 +15,7 @@ use tokio::{
 };
 
 const MAX_INBOUND_FROM_CHROME: usize = 16 * 1024 * 1024;
-const MAX_OUTBOUND_TO_CHROME: usize = 1024 * 1024;
+pub(crate) const MAX_OUTBOUND_TO_CHROME: usize = 1024 * 1024;
 const RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Reads a single Chrome Native Messaging length-prefixed UTF-8 frame.
@@ -58,8 +58,23 @@ pub fn write_native_message<W: Write>(writer: &mut W, text: &str) -> io::Result<
     Ok(())
 }
 
+pub(crate) fn oversized_outbound_error_frame(raw: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let id = parsed.get("id")?.clone();
+    if id.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{}\n",
+        json!({
+            "id": id,
+            "error": "native_messaging_outbound_too_large",
+        })
+    ))
+}
+
 /// Runs the long-lived Native Messaging stdio <-> local Host TCP relay loop.
-/// Exits cleanly when Chrome closes stdin.
+/// Exits cleanly when Chrome closes stdin or stdout breaks.
 pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'static str> {
     let (in_tx, mut in_rx) = mpsc::channel::<String>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
@@ -81,8 +96,12 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
         .spawn(move || {
             let mut stdout = io::stdout().lock();
             while let Some(line) = out_rx.blocking_recv() {
-                if write_native_message(&mut stdout, &line).is_err() {
-                    break;
+                match write_native_message(&mut stdout, &line) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             }
         })
@@ -94,6 +113,7 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
     };
 
     let mut notified_disconnected = false;
+    let mut stdin_eof = false;
     loop {
         while let Ok(_stale) = in_rx.try_recv() {}
         let Some((port, token)) = read_bridge_endpoint(state_dir) else {
@@ -153,7 +173,7 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
         let _ = notified_disconnected;
         send_status(&out_tx, true);
 
-        let mut stdin_closed = false;
+        let mut exit_bridge = false;
         let mut line_buf = String::new();
         loop {
             tokio::select! {
@@ -170,7 +190,8 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
                             }
                         }
                         None => {
-                            stdin_closed = true;
+                            stdin_eof = true;
+                            exit_bridge = true;
                             break;
                         }
                     }
@@ -184,8 +205,14 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
                             if clean.is_empty() {
                                 continue;
                             }
+                            if clean.len() > MAX_OUTBOUND_TO_CHROME {
+                                if let Some(err_frame) = oversized_outbound_error_frame(&clean) {
+                                    let _ = tcp_write.write_all(err_frame.as_bytes()).await;
+                                }
+                                continue;
+                            }
                             if out_tx.send(clean).await.is_err() {
-                                stdin_closed = true;
+                                exit_bridge = true;
                                 break;
                             }
                         }
@@ -194,7 +221,7 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
             }
         }
 
-        if stdin_closed {
+        if exit_bridge {
             break;
         }
         send_status(&out_tx, false);
@@ -202,6 +229,7 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
         tokio::select! {
             maybe_msg = in_rx.recv() => {
                 if maybe_msg.is_none() {
+                    stdin_eof = true;
                     break;
                 }
             }
@@ -210,7 +238,9 @@ pub async fn run_native_messaging_bridge(state_dir: &Path) -> Result<(), &'stati
     }
 
     drop(out_tx);
-    let _ = stdin_task.join();
     let _ = stdout_task.join();
+    if stdin_eof {
+        let _ = stdin_task.join();
+    }
     Ok(())
 }
