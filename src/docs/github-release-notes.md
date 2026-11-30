@@ -8,17 +8,14 @@ computer.
 
 ## Changes
 
-Styx `0.8.13` resolves browser file upload bridge deadlocks, restores manual browser upload usability after disconnect/failure, bridges extension download tracking, and bounds large-page snapshots/clicks on top of the `0.8.12` (Android Tier 2 `vdisplay-helper`) and `0.8.11` baselines:
+Styx `0.8.14` implements a structural Linux Hyprland shared foreground adapter in `cua-driver` so foreground Computer Use tools work without the optional isolated-input plugin, building on the `0.8.13` browser bridge fixes and `0.8.12` / `0.8.11` baselines:
 
-- **Local file upload path & Native Messaging deadlock fix (`browser-worker`, `native_host`, `cdp_relay`)**:
-  - Enabled `isLocal: true` on `chromium.connectOverCDP` in `browser-worker` so Playwright uses `DOM.setFileInputFiles` with local paths instead of base64-inlining large files inside >1 MiB `Runtime.callFunctionOn` JSON payloads that tripped Chrome Native Messaging's 1 MiB Host-to-Extension frame limit.
-  - Guarded `ExtensionPeer::call` (`cdp_relay`) and `run_native_messaging_bridge` (`native_host`) against `> 1 MiB` outbound frames cleanly with `native_messaging_outbound_too_large`, prevented `stdout_task` breakage on `InvalidInput`, and ensured `run_native_messaging_bridge` exits immediately if stdout breaks rather than blocking forever on `stdin_task.join()`.
-- **File chooser cleanup & detach recovery (`browser-extension`, `cdp_relay`)**:
-  - Tracked `Page.setInterceptFileChooserDialog` in `TabSession` and restored `{ enabled: false }` during tab detach and session teardown, with matching best-effort cleanup in Chrome Extension `0.2.3` (`background.js`) before `debugger.detach` and on Native Messaging disconnect so manual web uploads remain responsive without reloading the extension or restarting Chrome.
-- **Download visibility & Save As detection (`browser-extension`, `cdp_relay`, `browser-worker`)**:
-  - Added MV3 `"downloads"` event forwarding in Chrome Extension `0.2.3`, `Browser.setDownloadBehavior` + `Browser.downloadWillBegin` / file-copy / `Browser.downloadProgress` translation in `cdp_relay`, and a 2s settle check in `browser-worker` that surfaces explicit warnings when Chrome pauses on a native Save As dialog (`prompt_for_download`).
-- **Large-page snapshots, clicks & diagnostics (`browser-worker`)**:
-  - Raised default action timeout to `15000ms`, added a 15s bounded `depth=16` fallback for unbounded `browser_snapshot` and `browser_find`, and added viewport/bridge-vs-Chrome diagnostics on click timeouts and disconnected targets.
+- **Shared Hyprland Wayland foreground adapter (`cua-driver` / `platform-linux`)**:
+  - Wired Hyprland's exact-address Lua IPC activation (`hl.dsp.focus`) and active-window readback (`j/activewindow`) into the shared Wayland and interaction layers (`wayland::hyprland::active_window_target`, `activate_exact_by`, `wayland::activate_hyprland_target`, `open_vptr_session_in`, and `interaction::with_target_foreground`) so foreground operations focus the exact window and restore prior focus cleanly.
+  - Gated the optional plugin-only `hyprland_foreground` dispatch path on `hyprland_input::enabled()` (matching background dispatch) and restored standard `press_key.rs` routing, resolving `foreground_unavailable (unsupported_operation)` across `bring_to_front`, `click`, `double_click`, `right_click`, `scroll`, `drag`, `press_key`, `hotkey`, `type_text`, and `set_value`.
+  - Preserved exact-target AT-SPI editability + focus validation and Unicode/CJK virtual-keyboard typing for observed element `type_text` / `set_value`, and routed Wayland element click fallbacks through native Wayland foreground delivery instead of falling through to X11.
+- **Previous `0.8.13` baseline**:
+  - Chrome Extension `0.2.3` + `cdp_relay` / `browser-worker` fixes: local CDP `DOM.setFileInputFiles` uploads (avoiding >1 MiB Native Messaging frames), automatic `Page.setInterceptFileChooserDialog` cleanup on detach/disconnect, MV3 `downloads` event bridging & Save As (`prompt_for_download`) detection, bounded `depth=16` fallback for large-page snapshots/finds, and `15000ms` action timeouts with viewport/bridge diagnostics.
 - **Previous `0.8.12`, `0.8.11` & `0.8.10` baseline**:
   - Android Tier 2 `vdisplay-helper` multi-display isolation, frozen-tab `connectOverCDP` timeout protection, Chrome Extension `0.2.2` frozen-tab filtering, Native Messaging `read_line` cancel safety, 4-minute idle auto-park, Chrome Tab Group park/wake continuity, and CDP `targetId` normalization.
 

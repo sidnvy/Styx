@@ -1,7 +1,24 @@
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs b/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
+index eb94839..a5c4435 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
+@@ -730,7 +730,10 @@ pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()
+                 Err(error) if native::is_no_value_route(&error) => {
+                     Ok(select_option(object, value).unwrap_or(Err(error)))
+                 }
+-                done => done.map(Ok),
++                // Only a gone cached object is known to precede the write.
++                // Other errors include lost setter replies and bounded timeouts.
++                Err(error) if error.is::<native::CachedElementGone>() => Err(error),
++                done => Ok(done),
+             },
+             |idx| Ok(native::set_value(pid, idx, value)),
+         )
 diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs
+index bae6dee..f723cc8 100644
 --- a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs
 +++ b/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs
-@@ -1043,13 +1043,32 @@
+@@ -1043,13 +1043,32 @@ fn chromium_title_matches(accessible: &str, native: &str) -> bool {
      if native.is_empty() {
          return false;
      }
@@ -41,7 +58,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
  }
  
  fn correlate_hyprland_frame(
-@@ -1143,6 +1162,24 @@
+@@ -1143,6 +1162,24 @@ mod hyprland_frame_tests {
              ),
              Some(7)
          );
@@ -66,7 +83,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
      }
  
      #[test]
-@@ -3430,7 +3465,7 @@
+@@ -3430,7 +3467,7 @@ fn is_activation_action(name: &str) -> bool {
  fn is_checkbox_role(role: &str) -> bool {
      matches!(
          role.trim().to_ascii_lowercase().as_str(),
@@ -75,7 +92,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
      )
  }
  
-@@ -4189,6 +4224,50 @@
+@@ -4189,6 +4226,50 @@ pub fn element_enabled_ref(object_ref: &ObjectRef) -> Result<Option<bool>> {
      )
  }
  
@@ -126,7 +143,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
  /// [`focus_element`] on a snapshot-cached element identity.
  pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
      bounded_for(
-@@ -5822,7 +5901,7 @@
+@@ -5822,7 +5903,7 @@ async fn set_value_on(
      if let Ok(et) = proxies.editable_text().await {
          // Replace whole contents (parity with the Windows/macOS set_value,
          // which overwrite rather than insert at the caret).
@@ -135,7 +152,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
              commit_editable_write(&proxies).await;
              return Ok(());
          }
-@@ -5833,7 +5912,7 @@
+@@ -5833,7 +5914,7 @@ async fn set_value_on(
              Err(_) => 0,
          };
          match editable_insert_length_for(value, toolkit_of(acc)).await {
@@ -144,10 +161,194 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs b/li
                  commit_editable_write(&proxies).await;
                  return Ok(());
              }
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/interaction/mod.rs b/libs/cua-driver/rust/crates/platform-linux/src/interaction/mod.rs
+index 22754f3..ac7fc54 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/interaction/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/interaction/mod.rs
+@@ -130,6 +130,11 @@ pub fn with_target_foreground<T>(
+                 Ok(focused) => facts::Fact::Known(focused == Some(window_id)),
+                 Err(error) => facts::Fact::Unknown(format!("{error:#}")),
+             }
++        } else if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
++            match crate::wayland::hyprland::target_is_active(window_id, Some(pid)) {
++                Ok(focused) => facts::Fact::Known(focused),
++                Err(error) => facts::Fact::Unknown(format!("{error:#}")),
++            }
+         } else {
+             facts::Fact::Known(true)
+         };
+@@ -147,6 +152,34 @@ pub fn with_target_foreground<T>(
+             niri::restore_saved,
+         );
+     }
++    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
++        let window = crate::wayland::hyprland::window_for_address(window_id);
++        policy::identity(
++            &(pid, window_id),
++            &facts::Fact::Known(window.map(|w| (w.pid, w.address))),
++        )?;
++        return transaction(
++            &mut (),
++            |()| {
++                let prior = crate::wayland::hyprland::active_window_target()?;
++                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
++                    return Ok(None);
++                }
++                Ok(Some(prior))
++            },
++            |(), _| crate::wayland::hyprland::activate_exact_by(window_id, pid, confirm()),
++            body,
++            |(), prior, cleanup| {
++                let Some((prior_pid, prior_addr)) = prior else {
++                    return Ok(());
++                };
++                if crate::wayland::hyprland::window_for_address(prior_addr).is_none() {
++                    return Ok(());
++                }
++                crate::wayland::hyprland::activate_exact_by(prior_addr, prior_pid, cleanup)
++            },
++        );
++    }
+     if let Some(window) = sway_ipc::window_for_id(window_id) {
+         policy::identity(
+             &(pid, window_id),
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/bring_to_front.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/bring_to_front.rs
+index d1d758b..06a95da 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/tools/bring_to_front.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/bring_to_front.rs
+@@ -63,7 +63,10 @@ impl Tool for BringToFrontTool {
+                     }
+                 },
+             };
+-            if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
++            if crate::wayland::is_wayland()
++                && crate::wayland::hyprland::is_session()
++                && crate::wayland::hyprland_input::enabled()
++            {
+                 if args.opt_u64("window_id").is_none() {
+                     return foreground_hyprland_refusal("an exact window_id is required");
+                 }
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
+index b2569be..85550a2 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
+@@ -76,6 +76,6 @@ impl Tool for CheckPermissionsTool {
+             if x11_ok { "✅ available" } else { "❌ requires X11" }
+         );
+         ToolResult::text(status_text)
+-            .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::wayland::wayland_enabled(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
++            .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::wayland::wayland_enabled(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok, "wayland_virtual_keyboard": crate::wayland::keyboard_input_available() }))
+     }
+ }
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/click.rs
+index c69f88c..4b09bd4 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/tools/click.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/click.rs
+@@ -1347,6 +1347,13 @@ impl Tool for ClickTool {
+                 }
+             }
+ 
++            if crate::wayland::is_wayland() && !crate::wayland::is_inject_mode() {
++                if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, false)
++                {
++                    return refusal;
++                }
++            }
++
+             // The AX route was unavailable. Fall back to a real MPX pointer
+             // click at the element (no focus steal), then to a target-addressed
+             // X11 event for toolkits that accept it.
+@@ -1366,6 +1373,28 @@ impl Tool for ClickTool {
+                         );
+                     }
+                     let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
++                    if crate::wayland::is_wayland() {
++                        if crate::wayland::is_inject_mode() {
++                            return crate::wayland::inject_click(
++                                pid,
++                                xid2,
++                                lx,
++                                ly,
++                                count as u32,
++                                button,
++                            )
++                            .map(|()| PointerRoute::Wayland);
++                        }
++                        let aimed =
++                            crate::wayland::window_local_to_output(xid2, lx as i32, ly as i32)?;
++                        return crate::interaction::with_target_foreground(
++                            pid,
++                            xid2,
++                            crate::interaction::session_policy().click,
++                            || crate::wayland::click_focused(aimed, count as u32, button),
++                        )
++                        .map(|()| PointerRoute::Wayland);
++                    }
+                     // An explicit X11 foreground request needs the real XTest path
+                     // even for a plain click. Some native widgets (notably GTK
+                     // selectable rows) expose bounds but no AT-SPI Action and
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/impl_.rs
+index 67b2d8a..0d6adc3 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/tools/impl_.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/impl_.rs
+@@ -3063,6 +3063,13 @@ pub(crate) fn isolated_hyprland_background(delivery: crate::input::delivery::Del
+ }
+ 
+ pub(crate) fn hyprland_foreground(delivery: crate::input::delivery::DeliveryMode) -> bool {
++    delivery.is_foreground()
++        && crate::wayland::is_wayland()
++        && crate::wayland::hyprland::is_session()
++        && crate::wayland::hyprland_input::enabled()
++}
++
++pub(crate) fn hyprland_foreground_typing(delivery: crate::input::delivery::DeliveryMode) -> bool {
+     delivery.is_foreground()
+         && crate::wayland::is_wayland()
+         && crate::wayland::hyprland::is_session()
+@@ -5423,3 +5430,18 @@ mod cursor_hook_emission_tests {
+         assert!(seen[1].pressed);
+     }
+ }
++
++#[cfg(test)]
++mod hyprland_foreground_gate_tests {
++    use super::{hyprland_foreground, hyprland_foreground_typing};
++    use crate::input::delivery::DeliveryMode;
++
++    #[test]
++    fn hyprland_foreground_requires_enabled_plugin_while_typing_adapter_does_not() {
++        assert!(!hyprland_foreground(DeliveryMode::Background));
++        assert!(!hyprland_foreground_typing(DeliveryMode::Background));
++        if !crate::wayland::hyprland_input::enabled() {
++            assert!(!hyprland_foreground(DeliveryMode::Foreground));
++        }
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/right_click.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/right_click.rs
+index df66ead..52a3180 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/tools/right_click.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/right_click.rs
+@@ -159,8 +159,13 @@ impl Tool for RightClickTool {
+                             }
+                             if crate::wayland::is_wayland() {
+                                 let aimed = wayland_point.unwrap_or_else(|| (lxi, lyi).into());
+-                                return crate::wayland::click(xid, aimed, 1, 3)
+-                                    .map(|()| PointerRoute::Wayland);
++                                return crate::interaction::with_target_foreground(
++                                    pid,
++                                    xid,
++                                    crate::interaction::session_policy().menu,
++                                    || crate::wayland::click(xid, aimed, 1, 3),
++                                )
++                                .map(|()| PointerRoute::Wayland);
+                             }
+                             if delivery.is_foreground() {
+                                 return crate::interaction::with_x11_foreground(
 diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs
+index afc7991..c7e0369 100644
 --- a/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs
 +++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs
-@@ -13,10 +13,11 @@
+@@ -13,10 +13,11 @@ use crate::atspi::native::{OptionPick, OptionPickSent};
  
  use super::impl_::{
      attach_focus_guard, background_virtual_key, background_virtual_text, foreground_budget,
@@ -155,7 +356,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs b
 -    prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
 -    spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
 -    x11_pixel_click_no_focus_steal, ToolState,
-+    hyprland_foreground, input_error_result, non_ax_escalation,
++    hyprland_foreground_typing, input_error_result, non_ax_escalation,
 +    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
 +    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
 +    stale_observed_element, values_agree, window_local_to_screen, x11_pixel_click_no_focus_steal,
@@ -163,13 +364,13 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs b
  };
  
  // ── set_value ─────────────────────────────────────────────────────────────────
-@@ -127,6 +128,15 @@
+@@ -127,6 +128,15 @@ impl Tool for SetValueTool {
              }
              Err(error) => return ToolResult::error(format!("Task error: {error}")),
          };
 +        // Use the same exact-target native keyboard as foreground type_text.
 +        // The standard AX/selection attempt above remains the first route.
-+        if hyprland_foreground(delivery) {
++        if hyprland_foreground_typing(delivery) {
 +            let object = match token.object() {
 +                Ok(object) => object.clone(),
 +                Err(error) => return input_error_result(error),
@@ -179,156 +380,11 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs b
          // 2. No accessibility write route. A combo box is opened with a click
          //    and the option picked from its popup (whose items only exist and
          //    act while it is open), then the popup is closed. Anything else is
-diff --git a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
---- a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
-+++ b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
-@@ -362,7 +362,38 @@
-     Some((png, x, y))
- }
- 
-+fn capture_dpi_unaware_window(hwnd: u64) -> Result<Option<(Vec<u8>, bool, Option<FrameGeometry>)>> {
-+    use windows::Win32::UI::HiDpi::{
-+        GetAwarenessFromDpiAwarenessContext, GetWindowDpiAwarenessContext, DPI_AWARENESS_INVALID,
-+        DPI_AWARENESS_UNAWARE,
-+    };
-+    let context = unsafe { GetWindowDpiAwarenessContext(HWND(hwnd as *mut _)) };
-+    if context == Default::default() {
-+        bail!("window DPI context unavailable; capture geometry is unproven");
-+    }
-+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(context) };
-+    if awareness == DPI_AWARENESS_INVALID {
-+        bail!("window DPI awareness unavailable; capture geometry is unproven");
-+    }
-+    if awareness != DPI_AWARENESS_UNAWARE {
-+        return Ok(None);
-+    }
-+    let (pixels, width, height) = crate::wgc::screenshot_window_via_wgc(hwnd).map_err(|error| {
-+        anyhow::anyhow!(
-+            "DPI-unaware window needs compositor capture; no partial GDI or screen-region fallback: {error}"
-+        )
-+    })?;
-+    Ok(Some((
-+        cua_driver_core::image_utils::encode_bgra_to_png(&pixels, width, height)?,
-+        false,
-+        // WGC gives no proven screen origin. Preserve the existing restriction
-+        // against using this frame as mapped pixel-action evidence.
-+        None,
-+    )))
-+}
-+
- fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
-+    if let Some(capture) = capture_dpi_unaware_window(hwnd)? { return Ok(capture); }
-     match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
-         Ok(capture) => Ok(capture),
-         Err(primary_error) => {
-diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
---- a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
-+++ b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
-@@ -550,6 +550,23 @@
-     send_click_synthesized_mods_impl(target, sx, sy, count, button, modifiers, ClickMode::Desktop)
- }
- 
-+/// All requested mouse/modifier events were inserted, then focus moved outside
-+/// the exact target/owned-window set. This records dispatch, never visible effect
-+/// or authority over the newly foreground window.
-+#[derive(Debug)]
-+pub(crate) struct CompletedClickFocusChanged {
-+    pub(crate) target: u64,
-+    pub(crate) actual: u64,
-+}
-+
-+impl std::fmt::Display for CompletedClickFocusChanged {
-+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        write!(f, "foreground_unavailable: exact target HWND 0x{:x} or a verified same-process post-action window was not foreground after the click (actual foreground HWND 0x{:x})", self.target, self.actual)
-+    }
-+}
-+
-+impl std::error::Error for CompletedClickFocusChanged {}
-+
- #[derive(Clone, Copy, PartialEq)]
- enum ClickMode {
-     NonActivating,
-@@ -802,13 +819,13 @@
-                 foreground_target.expect("foreground target captured before input"),
-                 actual.0 as usize as u64,
-             ) {
--                bail!(
--                    "foreground_unavailable: exact target HWND {:?} or a verified same-process \
--                     post-action window was not foreground after the click \
--                     (actual foreground HWND {:?})",
--                    target.0,
--                    actual.0
--                );
-+                // This point is reachable only after complete SendInput. Keep
-+                // pre-dispatch and partial-send errors distinct from this fact.
-+                return Err(CompletedClickFocusChanged {
-+                    target: target.0 as usize as u64,
-+                    actual: actual.0 as usize as u64,
-+                }
-+                .into());
-             }
-         }
-     }
-diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
---- a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
-+++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
-@@ -37,6 +37,12 @@
-         "effect": "refused",
-         "detail": error.to_string(),
-     }))
-+}
-+
-+fn completed_click_focus_change(error: &anyhow::Error) -> bool {
-+    error
-+        .downcast_ref::<crate::input::mouse::CompletedClickFocusChanged>()
-+        .is_some()
- }
- 
- // ── click ─────────────────────────────────────────────────────────────────────
-@@ -763,6 +769,12 @@
-                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
-                     ))
-                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-+                    Ok(Err(error)) if completed_click_focus_change(&error) => {
-+                        ToolResult::text(format!(
-+                            "Sent the complete foreground click on [{idx}] at ({cx},{cy}); post-action foreground changed. Verify the effect with a fresh observation."
-+                        ))
-+                        .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
-+                    }
-                     Ok(Err(e)) => ToolResult::error(e.to_string()),
-                     Err(e) => ToolResult::error(format!("Task error: {e}")),
-                 };
-@@ -1533,3 +1545,26 @@
-         assert_eq!(capture_id["minLength"], 1);
-     }
- }
-+
-+#[cfg(test)]
-+mod completed_click_receipt_tests {
-+    use super::completed_click_focus_change;
-+
-+    #[test]
-+    fn completed_dispatch_requires_native_typed_receipt_not_error_text() {
-+        let receipt: anyhow::Error = crate::input::mouse::CompletedClickFocusChanged {
-+            target: 1,
-+            actual: 2,
-+        }
-+        .into();
-+        assert!(completed_click_focus_change(&receipt));
-+        let copied_text = anyhow::anyhow!(receipt.to_string());
-+        assert!(!completed_click_focus_change(&copied_text));
-+        assert!(!completed_click_focus_change(&anyhow::anyhow!(
-+            "foreground_unavailable: Windows did not activate exact target HWND; no mouse input was sent"
-+        )));
-+        assert!(!completed_click_focus_change(&anyhow::anyhow!(
-+            "SendInput inserted fewer modifier or mouse events than expected for the foreground click."
-+        )));
-+    }
-+}
 diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs
+index abd52cc..f856609 100644
 --- a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs
 +++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs
-@@ -12,16 +12,15 @@
+@@ -12,16 +12,15 @@ use serde_json::{json, Value};
  use std::{fs, sync::Arc};
  
  use super::impl_::{
@@ -344,7 +400,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
 -    stale_observed_element, text_typing_budget, unavailable_chromium_background,
 +    atspi_up, background_keyboard_refusal, background_virtual_text, coordinate_frame_is_desktop,
 +    coordinate_frame_schema, focus_by_pixel, focus_nested_inject_target, foreground_structured,
-+    hyprland_foreground, hyprland_input_result, inject_terminal_input, input_error_result,
++    hyprland_foreground_typing, hyprland_input_result, inject_terminal_input, input_error_result,
 +    invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process,
 +    is_webkitgtk_embedder, isolated_hyprland_background, isolated_hyprland_refusal,
 +    isolated_hyprland_result, isolated_hyprland_task_error, named_session_cursor_key,
@@ -354,7 +410,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
      unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
      values_agree, KeyRoute, ToolState,
  };
-@@ -64,6 +63,66 @@
+@@ -64,6 +63,66 @@ fn type_text_structured(path: &str, characters: usize, verified: bool) -> Value
      s
  }
  
@@ -421,10 +477,11 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
  /// Structured payload for the Electron/Chromium AX-echo case: the AT-SPI
  /// `insertText` rung returned success on a Chromium embedder, but on those
  /// surfaces the a11y bridge can accept and echo the write while the renderer
-@@ -163,6 +222,40 @@
+@@ -162,6 +221,40 @@ fn type_text_readback_result(
+ mod type_text_readback_tests {
      use super::*;
  
-     #[test]
++    #[test]
 +    fn foreground_text_completed_result_has_publishable_unverified_record() {
 +        let legacy = type_text_structured("wayland_keyboard", 4, false);
 +        assert!(
@@ -458,14 +515,14 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
 +        assert!(value.get("execution_state").is_none());
 +    }
 +
-+    #[test]
+     #[test]
      fn typed_text_is_confirmed_only_when_read_back() {
          let confirmed =
-             type_text_readback_result(1, 3, "-40", "via targeted AT-SPI", Some("-40.0".into()));
-@@ -444,93 +537,27 @@
+@@ -443,94 +536,28 @@ impl Tool for TypeTextTool {
+             );
          }
  
-         if hyprland_foreground(delivery) {
+-        if hyprland_foreground(delivery) {
 -            if xid_opt.is_none() {
 -                return foreground_hyprland_refusal("an exact window_id is required");
 -            }
@@ -508,6 +565,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
 -                    .await
 -            {
 -                return error;
++        if hyprland_foreground_typing(delivery) && token.is_some() {
 +            // Explicit foreground typing uses the normal compositor and virtual
 +            // keyboard protocol. It does not require the optional isolated-input
 +            // compositor plugin and never tries AX then repeats through keys.
@@ -574,10 +632,200 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs b
          }
  
          position_named_session_keyboard_cursor(
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
+index f16e4ed..c88c13e 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
+@@ -811,6 +811,45 @@ pub fn move_cursor(x: f64, y: f64) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Focus an exact compositor address only after binding it to the expected PID.
++/// Uses ordinary Hyprland IPC once, not the optional isolated-input plugin.
++pub fn activate_exact(address: u64, pid: u32) -> Result<()> {
++    activate_exact_by(
++        address,
++        pid,
++        crate::interaction::operation_deadline(QUERY_TIMEOUT),
++    )
++}
++
++/// Focus an exact compositor address only after binding it to the expected PID,
++/// waiting for compositor confirmation until `deadline`.
++pub fn activate_exact_by(address: u64, pid: u32, deadline: Instant) -> Result<()> {
++    capture_target(&list_windows()?, address, Some(pid))?;
++    if target_is_active(address, Some(pid))? {
++        return Ok(());
++    }
++    let mut ipc = ipc_connection()?;
++    let command = format!("/dispatch hl.dsp.focus({{ window = \"address:0x{address:x}\" }})");
++    let reply = read_reply(
++        &mut ipc,
++        command.as_bytes(),
++        query_time_remaining(deadline)?,
++    )?;
++    anyhow::ensure!(
++        reply.trim_ascii() == b"ok",
++        "Hyprland exact focus was refused: {}",
++        String::from_utf8_lossy(&reply)
++            .chars()
++            .take(256)
++            .collect::<String>()
++    );
++    anyhow::ensure!(
++        crate::interaction::confirm(deadline, |_| target_is_active(address, Some(pid)))?,
++        "Hyprland exact focus was not confirmed"
++    );
++    Ok(())
++}
++
+ pub fn window_for_address(address: u64) -> Option<Window> {
+     list_windows()
+         .ok()?
+@@ -891,6 +930,37 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
+     ))
+ }
+ 
++/// Return the currently active Hyprland window's `(pid, address)`, or `None`
++/// when no window holds compositor focus (`j/activewindow` returns `{}`).
++pub fn active_window_target() -> Result<Option<(u32, u64)>> {
++    let active: serde_json::Value = query("j/activewindow")?;
++    parse_active_window_target(&active)
++}
++
++fn parse_active_window_target(active: &serde_json::Value) -> Result<Option<(u32, u64)>> {
++    let Some(address_str) = active.get("address").and_then(|v| v.as_str()) else {
++        return Ok(None);
++    };
++    let trimmed = address_str.trim();
++    if trimmed.is_empty() {
++        return Ok(None);
++    }
++    let hex = trimmed
++        .strip_prefix("0x")
++        .or_else(|| trimmed.strip_prefix("0X"))
++        .unwrap_or(trimmed);
++    let address = u64::from_str_radix(hex, 16)
++        .with_context(|| format!("invalid Hyprland activewindow address: {address_str}"))?;
++    let Some(pid_u64) = active.get("pid").and_then(|v| v.as_u64()) else {
++        return Ok(None);
++    };
++    if address == 0 || pid_u64 == 0 {
++        return Ok(None);
++    }
++    let pid = u32::try_from(pid_u64).context("Hyprland activewindow pid out of range")?;
++    Ok(Some((pid, address)))
++}
++
+ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<Window> {
+     let target = windows
+         .iter()
+@@ -1863,4 +1933,26 @@ mod tests {
+         let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
+         assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+     }
++
++    #[test]
++    fn active_window_target_parses_present_empty_and_malformed_replies() {
++        assert_eq!(parse_active_window_target(&serde_json::json!({})).unwrap(), None);
++        assert_eq!(
++            parse_active_window_target(&serde_json::json!({"address": "", "pid": 0})).unwrap(),
++            None
++        );
++        assert_eq!(
++            parse_active_window_target(&serde_json::json!({"address": "0x0", "pid": 123})).unwrap(),
++            None
++        );
++        assert_eq!(
++            parse_active_window_target(&serde_json::json!({"address": "0x55a1b2c3", "pid": 4242}))
++                .unwrap(),
++            Some((4242, 0x55a1b2c3))
++        );
++        assert!(parse_active_window_target(
++            &serde_json::json!({"address": "not-hex", "pid": 4242})
++        )
++        .is_err());
++    }
+ }
 diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs
+index 13c2d22..de78216 100644
 --- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs
 +++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs
-@@ -2854,6 +2854,26 @@
+@@ -1941,9 +1941,10 @@ fn open_vptr_session_in(
+     activate_window_id: Option<u64>,
+     snapshot: Option<&hyprland::DesktopSnapshot>,
+ ) -> anyhow::Result<VptrSession> {
+-    // A niri window is activated by the pointer gate, once the action is
+-    // admitted; its id never reaches the foreign-toplevel match below.
++    // A niri or Hyprland window is activated via its exact compositor adapter;
++    // its id never reaches the foreign-toplevel title/handle match below.
+     let niri = niri::is_session();
++    let hyprland = is_wayland() && hyprland::is_session();
+     let deadline = niri.then(|| {
+         crate::input::action::current().map_or_else(
+             || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
+@@ -1992,7 +1993,7 @@ fn open_vptr_session_in(
+ 
+     // foreign-toplevel is only needed to activate a specific window before
+     // synthesising input; require it only when a caller actually asks for that.
+-    if activate_window_id.is_some() && !niri && state.manager.is_none() {
++    if activate_window_id.is_some() && !niri && !hyprland && state.manager.is_none() {
+         anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
+     }
+ 
+@@ -2001,10 +2002,14 @@ fn open_vptr_session_in(
+     })?;
+ 
+     if let Some(id) = activate_window_id.filter(|_| !niri) {
+-        let handle = matching_handle(&state, id)
+-            .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
+-        handle.activate(&seat);
+-        sync_by(&conn, &mut queue, &mut state, deadline)?;
++        if hyprland {
++            activate_hyprland_target(id, None)?;
++        } else {
++            let handle = matching_handle(&state, id)
++                .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
++            handle.activate(&seat);
++            sync_by(&conn, &mut queue, &mut state, deadline)?;
++        }
+     }
+ 
+     let vptr = mgr.create_virtual_pointer(Some(&seat), &qh, ());
+@@ -2074,19 +2079,25 @@ pub fn activate_window_for_input(window_id: u64) -> anyhow::Result<()> {
+ /// Activate a Wayland target with an explicit process identity when available.
+ /// The bundled compositor does not depend on connection-local Wayland object
+ /// ids: its control protocol resolves the one mapped toplevel owned by `pid`.
++fn activate_hyprland_target(window_id: u64, target_pid: Option<u32>) -> anyhow::Result<()> {
++    let window = hyprland::window_for_address(window_id)
++        .ok_or_else(|| anyhow::anyhow!("Hyprland target no longer exists"))?;
++    if let Some(expected_pid) = target_pid {
++        anyhow::ensure!(
++            window.pid == expected_pid,
++            "Hyprland target belongs to a different process"
++        );
++    }
++    hyprland::activate_exact(window_id, window.pid)
++}
++
+ pub fn activate_window_for_input_target(
+     window_id: u64,
+     target_pid: Option<u32>,
+ ) -> anyhow::Result<()> {
+     refuse_kwin_input(window_id)?;
+     if is_wayland() && hyprland::is_session() {
+-        // A full compositor address must never enter the generic protocol-id
+-        // or title-matching route. This observation-only adapter can attest an
+-        // already-active target, but cannot switch focus to a different one.
+-        if hyprland::target_is_active(window_id, target_pid)? {
+-            return Ok(());
+-        }
+-        anyhow::bail!("foreground_unavailable: exact-address Hyprland activation is not implemented; refusing title-based activation");
++        return activate_hyprland_target(window_id, target_pid);
+     }
+     if niri::is_session() {
+         // A niri id never enters the foreign-toplevel title route: focus the
+@@ -2854,6 +2865,26 @@ pub fn type_text(window_id: u64, text: &str) -> anyhow::Result<()> {
  /// the caller. This avoids re-resolving a title that can change mid-sequence
  /// (for example after opening a Chromium tab). Under niri, text goes out on
  /// niri's own keymap and stops if focus leaves the window that had it.
@@ -604,95 +852,48 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs b/lib
  pub fn type_text_focused(text: &str) -> anyhow::Result<()> {
      type_into(None, text)
  }
-diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
---- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
-+++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
-@@ -107,6 +107,30 @@
+@@ -2895,6 +2926,9 @@ fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
+     if niri::is_session() {
+         return niri::keyboard::type_text(window.or_else(niri_expected_window), text);
      }
- }
- 
-+/// Inspect the standard Wayland globals without constructing an input device.
-+pub(super) fn available() -> anyhow::Result<bool> {
-+    let conn = Connection::connect_to_env()?;
-+    let mut queue = conn.new_event_queue::<State>();
-+    let qh = queue.handle();
-+    conn.display().get_registry(&qh, ());
-+    let mut state = State::default();
-+    let deadline = std::time::Instant::now() + super::NIRI_ROUNDTRIP_TIMEOUT;
-+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-+    Ok(state.manager.is_some() && state.seats.selected().is_some())
-+}
-+
-+pub(super) fn type_text(
-+    text: &str,
-+    replace: bool,
-+    still_focused: impl FnMut(usize) -> anyhow::Result<()>,
-+) -> anyhow::Result<()> {
-+    let connection = Connection::connect_to_env()?;
-+    super::niri::keyboard::type_text_on_connection(connection, text, replace, still_focused)
-+}
-+
-+wayland_client::delegate_dispatch!(State: [wayland_client::protocol::wl_callback::WlCallback: super::Answered] => super::Answered);
-+
- pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
-     let transitions = hotkey_transitions(modifiers, key)?;
-     let conn = Connection::connect_to_env()?;
-diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
---- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
-+++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs
-@@ -811,6 +811,31 @@
-     Ok(())
- }
- 
-+/// Focus an exact compositor address only after binding it to the expected PID.
-+/// Uses ordinary Hyprland IPC once, not the optional isolated-input plugin.
-+pub fn activate_exact(address: u64, pid: u32) -> Result<()> {
-+    capture_target(&list_windows()?, address, Some(pid))?;
-+    if target_is_active(address, Some(pid))? {
-+        return Ok(());
++    if is_wayland() && hyprland::is_session() {
++        return virtual_keyboard::type_text(text, false, |_| Ok(()));
 +    }
-+    let mut ipc = ipc_connection()?;
-+    let command = format!("/dispatch hl.dsp.focus({{ window = \"address:0x{address:x}\" }})");
-+    let reply = read_reply(&mut ipc, command.as_bytes(), action_capped(QUERY_TIMEOUT)?)?;
-+    anyhow::ensure!(
-+        reply.trim_ascii() == b"ok",
-+        "Hyprland exact focus was refused: {}",
-+        String::from_utf8_lossy(&reply)
-+            .chars()
-+            .take(256)
-+            .collect::<String>()
-+    );
-+    anyhow::ensure!(
-+        target_is_active(address, Some(pid))?,
-+        "Hyprland exact focus was not confirmed"
-+    );
-+    Ok(())
-+}
-+
- pub fn window_for_address(address: u64) -> Option<Window> {
-     list_windows()
-         .ok()?
-diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
---- a/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
-+++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs
-@@ -76,6 +76,6 @@
-             if x11_ok { "✅ available" } else { "❌ requires X11" }
-         );
-         ToolResult::text(status_text)
--            .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::wayland::wayland_enabled(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
-+            .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::wayland::wayland_enabled(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok, "wayland_virtual_keyboard": crate::wayland::keyboard_input_available() }))
+     // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
+     // seat (notably sway), the compositor needs the first virtual-keyboard event
+     // to wire up keyboard routing, and that first key is dropped. Sacrificing a
+@@ -2974,6 +3008,11 @@ fn press_into(window: Option<u64>, key: &str) -> anyhow::Result<()> {
+     if niri::is_session() {
+         return niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym);
      }
- }
++    if is_wayland() && hyprland::is_session() {
++        if let Ok(()) = virtual_keyboard::hotkey(&[], key) {
++            return Ok(());
++        }
++    }
+     // Keep the sacrificial modifier and requested key in one virtual-keyboard
+     // lifetime. Starting a second wtype process creates a fresh protocol object,
+     // causing headless seats to drop the requested key as their first event.
+@@ -3017,6 +3056,11 @@ fn chord_into(window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
+         let expected = window.or_else(niri_expected_window);
+         return niri::keyboard::press(expected, &mods, &chord_keysym(&final_key));
+     }
++    if is_wayland() && hyprland::is_session() {
++        if let Ok(()) = virtual_keyboard::hotkey(&mods, &final_key) {
++            return Ok(());
++        }
++    }
+     if let Ok(()) = virtual_keyboard::hotkey(&mods, &final_key) {
+         return Ok(());
+     }
 diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboard.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboard.rs
+index e755809..a0bb28e 100644
 --- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboard.rs
 +++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboard.rs
-@@ -371,6 +371,73 @@
-             plan_text(xkb, map, group, text)
-         })?;
+@@ -373,6 +373,73 @@ pub(in crate::wayland) fn type_text(expected: Option<u64>, text: &str) -> Result
      outcome(sent, total, typed, finished)
-+}
-+
+ }
+ 
 +/// Use the same Unicode planner and bounded virtual-keyboard writer on an
 +/// already connected compositor. The caller owns exact window/element focus;
 +/// this entry invokes no niri IPC and checks that focus before each key.
@@ -758,10 +959,12 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboar
 +    )?;
 +    first.keys.insert(0, select_all);
 +    Ok(parts)
- }
- 
++}
++
  /// Press the key `name` (an X keysym name) with `modifiers` (`ctrl`,
-@@ -600,6 +667,11 @@
+ /// `shift`, `alt`, `logo`) held, into the niri window that has keyboard
+ /// focus, which must be `expected` when the caller activated one. The
+@@ -600,6 +667,11 @@ impl Keyboard {
          let socket = super::attested_wayland_socket()?;
          let connection =
              Connection::from_socket(socket).context("connect to niri's Wayland display")?;
@@ -773,12 +976,10 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboar
          let mut queue = connection.new_event_queue::<State>();
          let handle = queue.handle();
          connection.display().get_registry(&handle, ());
-@@ -822,6 +894,121 @@
-             .iter()
-             .flat_map(|part| part.keys.iter().map(|key| key.code))
+@@ -824,6 +896,121 @@ mod tests {
              .collect()
-+    }
-+
+     }
+ 
 +    #[test]
 +    fn foreground_text_plan_preserves_ascii_cjk_and_unicode() {
 +        let input = "Styx 中文 é € 😀";
@@ -892,25 +1093,49 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboar
 +            assert_eq!(sent.done, 1);
 +            assert!(outcome(sent, total, result, Ok(())).is_err());
 +        }
-     }
- 
++    }
++
      #[test]
-diff --git a/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs b/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
---- a/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
-+++ b/libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs
-@@ -730,7 +730,10 @@
-                 Err(error) if native::is_no_value_route(&error) => {
-                     Ok(select_option(object, value).unwrap_or(Err(error)))
-                 }
--                done => done.map(Ok),
-+                // Only a gone cached object is known to precede the write.
-+                // Other errors include lost setter replies and bounded timeouts.
-+                Err(error) if error.is::<native::CachedElementGone>() => Err(error),
-+                done => Ok(done),
-             },
-             |idx| Ok(native::set_value(pid, idx, value)),
-         )
+     fn every_character_goes_out_on_its_own_key_in_the_layout() {
+         // `wtype` would put `.` on code 14 (Backspace) here, deleting the m.
+diff --git a/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs b/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
+index 8bdb5ae..70f9cf7 100644
+--- a/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
++++ b/libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs
+@@ -107,6 +107,30 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
+     }
+ }
+ 
++/// Inspect the standard Wayland globals without constructing an input device.
++pub(super) fn available() -> anyhow::Result<bool> {
++    let conn = Connection::connect_to_env()?;
++    let mut queue = conn.new_event_queue::<State>();
++    let qh = queue.handle();
++    conn.display().get_registry(&qh, ());
++    let mut state = State::default();
++    let deadline = std::time::Instant::now() + super::NIRI_ROUNDTRIP_TIMEOUT;
++    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
++    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
++    Ok(state.manager.is_some() && state.seats.selected().is_some())
++}
++
++pub(super) fn type_text(
++    text: &str,
++    replace: bool,
++    still_focused: impl FnMut(usize) -> anyhow::Result<()>,
++) -> anyhow::Result<()> {
++    let connection = Connection::connect_to_env()?;
++    super::niri::keyboard::type_text_on_connection(connection, text, replace, still_focused)
++}
++
++wayland_client::delegate_dispatch!(State: [wayland_client::protocol::wl_callback::WlCallback: super::Answered] => super::Answered);
++
+ pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
+     let transitions = hotkey_transitions(modifiers, key)?;
+     let conn = Connection::connect_to_env()?;
 diff --git a/libs/cua-driver/rust/crates/platform-linux/tests/set_value_outcome.rs b/libs/cua-driver/rust/crates/platform-linux/tests/set_value_outcome.rs
+new file mode 100644
+index 0000000..32dfb8f
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-linux/tests/set_value_outcome.rs
 @@ -0,0 +1,273 @@
@@ -1187,60 +1412,152 @@ diff --git a/libs/cua-driver/rust/crates/platform-linux/tests/set_value_outcome.
 +    assert_eq!(observed.setters, before.setters);
 +    assert_eq!(observed.effects, before.effects);
 +}
-
-
-diff --git a/libs/cua-driver/rust/crates/platform-linux/src/tools/press_key.rs b/libs/cua-driver/rust/crates/platform-linux/src/tools/press_key.rs
---- a/libs/cua-driver/rust/crates/platform-linux/src/tools/press_key.rs
-+++ b/libs/cua-driver/rust/crates/platform-linux/src/tools/press_key.rs
-@@ -273,6 +273,51 @@
-             if xid_opt.is_none() {
-                 return foreground_hyprland_refusal("an exact window_id is required");
-             }
-+            if !crate::wayland::hyprland_input::enabled() {
-+                if !crate::wayland::keyboard_input_available() {
-+                    return ToolResult::error("native Wayland virtual keyboard is unavailable")
-+                        .with_structured(json!({"code":"keyboard_unavailable","effect":"none"}));
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
+index bf1f614..a18cddf 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
+@@ -362,7 +362,38 @@ pub(crate) fn screenshot_window_click_target(
+     Some((png, x, y))
+ }
+ 
++fn capture_dpi_unaware_window(hwnd: u64) -> Result<Option<(Vec<u8>, bool, Option<FrameGeometry>)>> {
++    use windows::Win32::UI::HiDpi::{
++        GetAwarenessFromDpiAwarenessContext, GetWindowDpiAwarenessContext, DPI_AWARENESS_INVALID,
++        DPI_AWARENESS_UNAWARE,
++    };
++    let context = unsafe { GetWindowDpiAwarenessContext(HWND(hwnd as *mut _)) };
++    if context == Default::default() {
++        bail!("window DPI context unavailable; capture geometry is unproven");
++    }
++    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(context) };
++    if awareness == DPI_AWARENESS_INVALID {
++        bail!("window DPI awareness unavailable; capture geometry is unproven");
++    }
++    if awareness != DPI_AWARENESS_UNAWARE {
++        return Ok(None);
++    }
++    let (pixels, width, height) = crate::wgc::screenshot_window_via_wgc(hwnd).map_err(|error| {
++        anyhow::anyhow!(
++            "DPI-unaware window needs compositor capture; no partial GDI or screen-region fallback: {error}"
++        )
++    })?;
++    Ok(Some((
++        cua_driver_core::image_utils::encode_bgra_to_png(&pixels, width, height)?,
++        false,
++        // WGC gives no proven screen origin. Preserve the existing restriction
++        // against using this frame as mapped pixel-action evidence.
++        None,
++    )))
++}
++
+ fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
++    if let Some(capture) = capture_dpi_unaware_window(hwnd)? { return Ok(capture); }
+     match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
+         Ok(capture) => Ok(capture),
+         Err(primary_error) => {
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+index e200056..611f189 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+@@ -550,6 +550,23 @@ pub fn send_click_synthesized_desktop_mods(
+     send_click_synthesized_mods_impl(target, sx, sy, count, button, modifiers, ClickMode::Desktop)
+ }
+ 
++/// All requested mouse/modifier events were inserted, then focus moved outside
++/// the exact target/owned-window set. This records dispatch, never visible effect
++/// or authority over the newly foreground window.
++#[derive(Debug)]
++pub(crate) struct CompletedClickFocusChanged {
++    pub(crate) target: u64,
++    pub(crate) actual: u64,
++}
++
++impl std::fmt::Display for CompletedClickFocusChanged {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "foreground_unavailable: exact target HWND 0x{:x} or a verified same-process post-action window was not foreground after the click (actual foreground HWND 0x{:x})", self.target, self.actual)
++    }
++}
++
++impl std::error::Error for CompletedClickFocusChanged {}
++
+ #[derive(Clone, Copy, PartialEq)]
+ enum ClickMode {
+     NonActivating,
+@@ -802,13 +819,13 @@ fn send_click_synthesized_mods_impl(
+                 foreground_target.expect("foreground target captured before input"),
+                 actual.0 as usize as u64,
+             ) {
+-                bail!(
+-                    "foreground_unavailable: exact target HWND {:?} or a verified same-process \
+-                     post-action window was not foreground after the click \
+-                     (actual foreground HWND {:?})",
+-                    target.0,
+-                    actual.0
+-                );
++                // This point is reachable only after complete SendInput. Keep
++                // pre-dispatch and partial-send errors distinct from this fact.
++                return Err(CompletedClickFocusChanged {
++                    target: target.0 as usize as u64,
++                    actual: actual.0 as usize as u64,
 +                }
-+                let object = token.as_ref().and_then(|t| t.object().ok().cloned());
-+                let key_owned = key.clone();
-+                let mods_owned = mods.clone();
-+                let result = spawn_blocking_bounded(
-+                    "foreground key",
-+                    foreground_budget(1),
-+                    move || {
-+                        crate::wayland::hyprland::activate_exact(xid, pid)?;
-+                        if let Some(obj) = object.as_ref() {
-+                            let _ = crate::atspi::native::focus_element_ref(obj)?;
-+                        }
-+                        if !crate::wayland::hyprland::target_is_active(xid, Some(pid))? {
-+                            anyhow::bail!("target lost compositor focus before key press");
-+                        }
-+                        crate::wayland::press_key_focused_once(&mods_owned, &key_owned)
-+                    },
-+                )
-+                .await;
-+                return match result {
-+                    Ok(Ok(())) => {
-+                        super::impl_::hyprland_input_result(Ok(json!({"ok": true})), true)
-+                    }
-+                    Ok(Err(error)) => {
-+                        let detail: String = format!("{error:#}").chars().take(512).collect();
-+                        ToolResult::error(format!(
-+                            "foreground keyboard key outcome is unconfirmed: {detail}"
++                .into());
+             }
+         }
+     }
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+index 3fb9b69..7156be2 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+@@ -39,6 +39,12 @@ fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
+     }))
+ }
+ 
++fn completed_click_focus_change(error: &anyhow::Error) -> bool {
++    error
++        .downcast_ref::<crate::input::mouse::CompletedClickFocusChanged>()
++        .is_some()
++}
++
+ // ── click ─────────────────────────────────────────────────────────────────────
+ 
+ fn posted_pixel_click_result(pid: u32, click_word: &str) -> ToolResult {
+@@ -763,6 +769,12 @@ impl Tool for ClickTool {
+                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+                     ))
+                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
++                    Ok(Err(error)) if completed_click_focus_change(&error) => {
++                        ToolResult::text(format!(
++                            "Sent the complete foreground click on [{idx}] at ({cx},{cy}); post-action foreground changed. Verify the effect with a fresh observation."
 +                        ))
-+                        .with_structured(json!({
-+                            "code": "foreground_input_unknown",
-+                            "effect": "unknown",
-+                            "detail": detail,
-+                        }))
++                        .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
 +                    }
-+                    Err(error) => ToolResult::error(format!("foreground key task: {error}"))
-+                        .with_structured(json!({
-+                            "code": "foreground_input_unknown",
-+                            "effect": "unknown",
-+                        })),
-+                };
-+            }
-             let action = match foreground_hyprland_key(key, mods) {
-                 Ok(action) => action,
-                 Err(error) => return error,
+                     Ok(Err(e)) => ToolResult::error(e.to_string()),
+                     Err(e) => ToolResult::error(format!("Task error: {e}")),
+                 };
+@@ -1533,3 +1545,26 @@ mod click_capture_id_schema_tests {
+         assert_eq!(capture_id["minLength"], 1);
+     }
+ }
++
++#[cfg(test)]
++mod completed_click_receipt_tests {
++    use super::completed_click_focus_change;
++
++    #[test]
++    fn completed_dispatch_requires_native_typed_receipt_not_error_text() {
++        let receipt: anyhow::Error = crate::input::mouse::CompletedClickFocusChanged {
++            target: 1,
++            actual: 2,
++        }
++        .into();
++        assert!(completed_click_focus_change(&receipt));
++        let copied_text = anyhow::anyhow!(receipt.to_string());
++        assert!(!completed_click_focus_change(&copied_text));
++        assert!(!completed_click_focus_change(&anyhow::anyhow!(
++            "foreground_unavailable: Windows did not activate exact target HWND; no mouse input was sent"
++        )));
++        assert!(!completed_click_focus_change(&anyhow::anyhow!(
++            "SendInput inserted fewer modifier or mouse events than expected for the foreground click."
++        )));
++    }
++}
