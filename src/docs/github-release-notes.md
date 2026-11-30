@@ -8,15 +8,19 @@ computer.
 
 ## Changes
 
-Styx `0.8.12` introduces first-party Android Tier 2 virtual display management and multi-display isolation on top of the `0.8.11` baseline:
+Styx `0.8.13` resolves browser file upload bridge deadlocks, restores manual browser upload usability after disconnect/failure, bridges extension download tracking, and bounds large-page snapshots/clicks on top of the `0.8.12` (Android Tier 2 `vdisplay-helper`) and `0.8.11` baselines:
 
-- **Android Tier 2 `vdisplay-helper` (`styx-vdisplay`, UID 2000 shell)**:
-  - Adds managed virtual display lifecycle (`android_create_display`, `android_destroy_display`), targeted display app launching (`android_launch_app` via `cmd activity start-activity --display`, hiding virtual IME popups from Display 0), `ImageReader` capture over `SharedMemory` (`PROT_READ`), and `InputManager` secondary-display touch & navigation (`back`/`home`/`recents`) routing.
-  - Strict mutual UID authentication (`VDisplayBinderProvider` allows only `SHELL_UID`/`ROOT_UID` registration; `HelperBinder` allows only `com.styx.host`/`SHELL_UID`/`ROOT_UID`) with zero root permissions and preserved lockscreen/`FLAG_SECURE` boundaries.
-- **Per-display Android observation isolation (`StyxAccessibilityService` / MCP contract)**:
-  - Isolates accessibility wait sequences per `displayId` (`screenEventsByDisplay`) so background display transitions no longer race physical screen events, and updates `PUBLIC-MCP-V1.json` with the 3 new Android tools.
-- **Previous `0.8.11` & `0.8.10` baseline**:
-  - Frozen-tab `connectOverCDP` timeout handling (`cdp_relay`), Chrome Extension `0.2.2` frozen-tab filtering, Native Messaging `read_line` cancel safety, 4-minute Host-side idle auto-park (`DEFAULT_IDLE_PARK_TIMEOUT = 240s`), Chrome Tab Group continuity across park/wake, layered Styx Tab Group cleanup, and CDP `targetId` normalization.
+- **Local file upload path & Native Messaging deadlock fix (`browser-worker`, `native_host`, `cdp_relay`)**:
+  - Enabled `isLocal: true` on `chromium.connectOverCDP` in `browser-worker` so Playwright uses `DOM.setFileInputFiles` with local paths instead of base64-inlining large files inside >1 MiB `Runtime.callFunctionOn` JSON payloads that tripped Chrome Native Messaging's 1 MiB Host-to-Extension frame limit.
+  - Guarded `ExtensionPeer::call` (`cdp_relay`) and `run_native_messaging_bridge` (`native_host`) against `> 1 MiB` outbound frames cleanly with `native_messaging_outbound_too_large`, prevented `stdout_task` breakage on `InvalidInput`, and ensured `run_native_messaging_bridge` exits immediately if stdout breaks rather than blocking forever on `stdin_task.join()`.
+- **File chooser cleanup & detach recovery (`browser-extension`, `cdp_relay`)**:
+  - Tracked `Page.setInterceptFileChooserDialog` in `TabSession` and restored `{ enabled: false }` during tab detach and session teardown, with matching best-effort cleanup in Chrome Extension `0.2.3` (`background.js`) before `debugger.detach` and on Native Messaging disconnect so manual web uploads remain responsive without reloading the extension or restarting Chrome.
+- **Download visibility & Save As detection (`browser-extension`, `cdp_relay`, `browser-worker`)**:
+  - Added MV3 `"downloads"` event forwarding in Chrome Extension `0.2.3`, `Browser.setDownloadBehavior` + `Browser.downloadWillBegin` / file-copy / `Browser.downloadProgress` translation in `cdp_relay`, and a 2s settle check in `browser-worker` that surfaces explicit warnings when Chrome pauses on a native Save As dialog (`prompt_for_download`).
+- **Large-page snapshots, clicks & diagnostics (`browser-worker`)**:
+  - Raised default action timeout to `15000ms`, added a 15s bounded `depth=16` fallback for unbounded `browser_snapshot` and `browser_find`, and added viewport/bridge-vs-Chrome diagnostics on click timeouts and disconnected targets.
+- **Previous `0.8.12`, `0.8.11` & `0.8.10` baseline**:
+  - Android Tier 2 `vdisplay-helper` multi-display isolation, frozen-tab `connectOverCDP` timeout protection, Chrome Extension `0.2.2` frozen-tab filtering, Native Messaging `read_line` cancel safety, 4-minute idle auto-park, Chrome Tab Group park/wake continuity, and CDP `targetId` normalization.
 
 All existing Gateway MCP tool names, Host identities, device pairings, browser
 profiles, and Android/Windows/macOS release signing identities remain unchanged.

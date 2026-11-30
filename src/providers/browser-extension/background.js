@@ -167,8 +167,24 @@ function createExtensionController(chromeApi, env = {}) {
     });
   }
 
+  async function resetFileChooserInterception(tabId) {
+    if (typeof chromeApi.debugger?.sendCommand !== "function") {
+      return;
+    }
+    try {
+      await chromeApi.debugger.sendCommand(
+        { tabId },
+        "Page.setInterceptFileChooserDialog",
+        { enabled: false },
+      );
+    } catch {
+      // Tab may already be detached, closed, or non-attachable.
+    }
+  }
+
   async function detachTabSafe(tabId) {
     attachedTabs.delete(tabId);
+    await resetFileChooserInterception(tabId);
     try {
       await chromeApi.debugger.detach({ tabId });
     } catch (err) {
@@ -184,6 +200,7 @@ function createExtensionController(chromeApi, env = {}) {
     attachedTabs.clear();
     let detached = 0;
     for (const tabId of tabIds) {
+      await resetFileChooserInterception(tabId);
       try {
         await chromeApi.debugger.detach({ tabId });
         detached += 1;
@@ -576,6 +593,82 @@ function createExtensionController(chromeApi, env = {}) {
     chromeApi.tabs.onActivated?.addListener?.(() => {
       ensureConnected();
     });
+
+    if (chromeApi.downloads?.onCreated?.addListener) {
+      chromeApi.downloads.onCreated.addListener((item) => {
+        if (!hostConnected || attachedTabs.size === 0 || typeof item?.id !== "number") {
+          return;
+        }
+        emitEvent("chrome.downloads.onCreated", [
+          {
+            id: item.id,
+            url: item.finalUrl || item.url || "",
+            filename: item.filename || "",
+            mime: item.mime || "",
+            state: item.state || "in_progress",
+            totalBytes: typeof item.totalBytes === "number" ? item.totalBytes : -1,
+            bytesReceived: typeof item.bytesReceived === "number" ? item.bytesReceived : 0,
+          },
+        ]);
+      });
+    }
+
+    if (chromeApi.downloads?.onDeterminingFilename?.addListener) {
+      chromeApi.downloads.onDeterminingFilename.addListener((item, suggest) => {
+        if (typeof suggest === "function") {
+          try {
+            suggest();
+          } catch {}
+        }
+        if (!hostConnected || attachedTabs.size === 0 || typeof item?.id !== "number") {
+          return;
+        }
+        emitEvent("chrome.downloads.onDeterminingFilename", [
+          {
+            id: item.id,
+            url: item.finalUrl || item.url || "",
+            filename: item.filename || "",
+            mime: item.mime || "",
+            state: item.state || "in_progress",
+            totalBytes: typeof item.totalBytes === "number" ? item.totalBytes : -1,
+            bytesReceived: typeof item.bytesReceived === "number" ? item.bytesReceived : 0,
+          },
+        ]);
+      });
+    }
+
+    if (chromeApi.downloads?.onChanged?.addListener) {
+      chromeApi.downloads.onChanged.addListener((delta) => {
+        if (!hostConnected || attachedTabs.size === 0 || typeof delta?.id !== "number") {
+          return;
+        }
+        const state = delta.state?.current;
+        if (state !== "complete" && state !== "interrupted") {
+          return;
+        }
+        const emitChanged = (item) => {
+          emitEvent("chrome.downloads.onChanged", [
+            {
+              id: delta.id,
+              state,
+              error: delta.error?.current || item?.error || "",
+              filename: item?.filename || delta.filename?.current || "",
+              url: item?.finalUrl || item?.url || "",
+              totalBytes: typeof item?.totalBytes === "number" ? item.totalBytes : -1,
+              bytesReceived: typeof item?.bytesReceived === "number" ? item.bytesReceived : 0,
+            },
+          ]);
+        };
+        if (typeof chromeApi.downloads?.search === "function") {
+          void chromeApi.downloads
+            .search({ id: delta.id })
+            .then((items) => emitChanged(Array.isArray(items) ? items[0] : null))
+            .catch(() => emitChanged(null));
+        } else {
+          emitChanged(null);
+        }
+      });
+    }
   }
 
   return {

@@ -25,6 +25,9 @@ function fact(event) {
 }
 const NATIVE_META = 'app.styx/browser-native';
 const STATE_TOOL = 'styx_browser_state';
+const BOUNDED_SNAPSHOT_TIMEOUT_MS = 15000;
+const BOUNDED_SNAPSHOT_FALLBACK_DEPTH = 16;
+const DOWNLOAD_SETTLE_WAIT_MS = 2000;
 const stateTool = {
   name: STATE_TOOL,
   description: 'Read factual native Browser epoch/state without launching a context.',
@@ -35,6 +38,72 @@ let nativeEpoch = 1, nativeClosed = false, epochExhausted = false;
 let closeRequestId;
 let attachedBrowser;
 let contextPromise, context, backend, client, server, startupPromise, closing = false, cleanupPromise;
+const activeDownloads = new Set();
+function extractResultText(result) {
+  return (Array.isArray(result?.content) ? result.content : [])
+    .filter(item => item?.type === 'text' && typeof item.text === 'string')
+    .map(item => item.text)
+    .join('\n');
+}
+function appendResultText(result, extraText) {
+  const content = Array.isArray(result?.content) ? [...result.content] : [];
+  content.push({ type: 'text', text: extraText });
+  return { ...result, content };
+}
+function searchSnapshotYaml(snapshotText, toolArgs = {}) {
+  let matcher = () => false;
+  let queryLabel = '';
+  if (typeof toolArgs.regex === 'string' && toolArgs.regex.length > 0) {
+    const rawRegex = toolArgs.regex;
+    queryLabel = rawRegex;
+    const slashMatch = rawRegex.match(/^\/(.+)\/([gimsuy]*)$/);
+    try {
+      const re = slashMatch
+        ? new RegExp(slashMatch[1], slashMatch[2].replace(/g/g, ''))
+        : new RegExp(rawRegex);
+      matcher = line => re.test(line);
+    } catch {
+      matcher = line => line.includes(rawRegex);
+    }
+  } else {
+    const plain = String(toolArgs.text ?? '').trim();
+    queryLabel = plain;
+    const needle = plain.toLowerCase();
+    matcher = needle.length > 0 ? line => line.toLowerCase().includes(needle) : () => false;
+  }
+  const matches = [];
+  for (const line of String(snapshotText ?? '').split(/\r?\n/)) {
+    if (matcher(line)) {
+      matches.push(line);
+      if (matches.length >= 100) break;
+    }
+  }
+  if (matches.length === 0) {
+    return `No matches found for "${queryLabel}" in bounded snapshot (depth=${BOUNDED_SNAPSHOT_FALLBACK_DEPTH}).`;
+  }
+  return `Found ${matches.length}${matches.length === 100 ? '+' : ''} matches in bounded snapshot (depth=${BOUNDED_SNAPSHOT_FALLBACK_DEPTH}, full snapshot exceeded ${BOUNDED_SNAPSHOT_TIMEOUT_MS}ms):\n${matches.join('\n')}`;
+}
+async function callToolBounded(name, args, parentSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+  try {
+    return await client.callTool({ name, arguments: args ?? {} }, undefined, { signal });
+  } catch (err) {
+    if (timedOut && !parentSignal?.aborted) {
+      const timeoutErr = new Error(`browser_tool_bounded_timeout:${name}`);
+      timeoutErr.isBoundedTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function advanceEpoch() {
   if (epochExhausted) return false;
   if (nativeEpoch === Number.MAX_SAFE_INTEGER) {
@@ -107,6 +176,26 @@ async function main() {
         advanceEpoch();
         fact('browser_native_page_closed');
       });
+      page.on('download', download => {
+        const record = {
+          download,
+          suggestedFilename: download.suggestedFilename?.() || 'download',
+          url: download.url?.() || '',
+          settled: false,
+          failure: null,
+        };
+        activeDownloads.add(record);
+        record.done = (async () => {
+          try {
+            await download.path();
+            record.failure = await download.failure().catch(() => null);
+          } catch (err) {
+            record.failure = await download.failure().catch(() => String(err?.message || 'failed'));
+          } finally {
+            record.settled = true;
+          }
+        })();
+      });
     };
     for (const page of value.pages()) pageObserved(page);
     value.on('page', pageObserved);
@@ -125,9 +214,11 @@ async function main() {
   };
   const getOwnedContext = () => {
     if (closing) throw new Error('browser_worker_closing');
-    // Extension-Bridge mode resets pre-attach connection failures so retries stay NotDispatched.
+    // Extension-Bridge mode is local Host loopback; enabling `isLocal` lets
+    // `DOM.setFileInputFiles` stream local paths without 1 MiB Native Messaging JSON bloat,
+    // while Host relays `Browser.setDownloadBehavior` & `chrome.downloads` completion.
     contextPromise ??= chromium.connectOverCDP(config.cdp_endpoint, {
-      noDefaults: true,
+      isLocal: true,
       timeout: 25000,
     }).then(async browser => {
       const value = browser.contexts()[0];
@@ -156,7 +247,7 @@ async function main() {
     browser: { browserName: 'chromium', isolated: false },
     capabilities: ['core'], webmcp: false, outputDir: config.output_dir,
     filePaths: 'absolute', snapshot: { mode: 'none' }, imageResponses: 'allow',
-    timeouts: { idle: 0 },
+    timeouts: { idle: 0, action: 15000 },
   }, getOwnedContext);
   client = new Client({ name: 'styx-browser-native-backend', version: '0.1.0' }, { capabilities: { roots: { listChanged: false } } });
   client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: [
@@ -208,7 +299,83 @@ async function main() {
     if (params.name === 'browser_close'
         || (params.name === 'browser_tabs' && params.arguments?.action === 'close')) closeRequestId = extra.requestId;
     try {
-      result = await client.callTool({ name: params.name, arguments: params.arguments ?? {} }, undefined, { signal: extra.signal });
+      const toolArgs = params.arguments ?? {};
+      const useBoundedFallback =
+        (params.name === 'browser_snapshot' && toolArgs.depth === undefined)
+        || params.name === 'browser_find';
+      if (useBoundedFallback) {
+        try {
+          result = await callToolBounded(params.name, toolArgs, extra.signal, BOUNDED_SNAPSHOT_TIMEOUT_MS);
+        } catch (err) {
+          if (err?.isBoundedTimeout && !closing && !nativeClosed && attachedBrowser?.isConnected?.()) {
+            const snapArgs = params.name === 'browser_snapshot'
+              ? { ...toolArgs, depth: BOUNDED_SNAPSHOT_FALLBACK_DEPTH }
+              : { depth: BOUNDED_SNAPSHOT_FALLBACK_DEPTH };
+            const snapResult = await client.callTool(
+              { name: 'browser_snapshot', arguments: snapArgs },
+              undefined,
+              { signal: extra.signal },
+            );
+            if (params.name === 'browser_find' && !snapResult?.isError) {
+              const snapText = extractResultText(snapResult);
+              const findText = searchSnapshotYaml(snapText, toolArgs);
+              result = { ...snapResult, content: [{ type: 'text', text: findText }] };
+            } else {
+              result = snapResult?.isError
+                ? snapResult
+                : appendResultText(
+                    snapResult,
+                    `### Notice\n- Unbounded snapshot exceeded ${BOUNDED_SNAPSHOT_TIMEOUT_MS}ms and automatically fell back to depth=${BOUNDED_SNAPSHOT_FALLBACK_DEPTH}. Pass explicit \`depth\` for faster repeated inspection.`,
+                  );
+            }
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        result = await client.callTool({ name: params.name, arguments: toolArgs }, undefined, { signal: extra.signal });
+      }
+      if (activeDownloads.size > 0) {
+        const pending = Array.from(activeDownloads).filter(r => !r.settled);
+        if (pending.length > 0) {
+          await Promise.race([
+            Promise.allSettled(pending.map(r => r.done)),
+            new Promise(resolve => setTimeout(resolve, DOWNLOAD_SETTLE_WAIT_MS)),
+          ]);
+        }
+        const notes = [];
+        const existingText = extractResultText(result);
+        for (const r of Array.from(activeDownloads)) {
+          activeDownloads.delete(r);
+          if (r.settled) {
+            if (r.failure) {
+              notes.push(`- Download "${r.suggestedFilename}" failed or was canceled (${r.failure}).`);
+            } else if (!existingText.includes('Downloaded file') && !existingText.includes(r.suggestedFilename)) {
+              notes.push(`- Verified download "${r.suggestedFilename}" completed via Chrome Downloads (output_dir: ${config.output_dir}).`);
+            }
+          } else {
+            notes.push(`- Download "${r.suggestedFilename}" (${r.url || 'unknown URL'}) started but did not complete within ${DOWNLOAD_SETTLE_WAIT_MS}ms. Chrome may have opened a native "Save As" dialog ("Ask where to save each file before downloading"), which automation cannot dismiss; the file is NOT yet confirmed saved on disk.`);
+          }
+        }
+        if (notes.length > 0) {
+          result = appendResultText(result, `### Download Status\n${notes.join('\n')}`);
+        }
+      }
+      if (result?.isError) {
+        const errText = extractResultText(result);
+        if (params.name === 'browser_click' && /Timeout\s+\d+ms\s+exceeded/i.test(errText)) {
+          result = appendResultText(
+            result,
+            '### Styx Diagnostic\n- Click timed out. If the target element is outside the viewport, obscured, or in a scrollable pane, resize the viewport, scroll the container, or re-snapshot with bounded depth before retrying.',
+          );
+        }
+        if (/Target page, context or browser has been closed/i.test(errText)) {
+          result = appendResultText(
+            result,
+            `### Styx Diagnostic\n- Chrome CDP target/bridge closed (${nativeClosed ? 'extension_bridge_disconnected' : 'target_or_tab_closed'}); the desktop Chrome browser may still be alive. Retry or re-verify Styx Browser Bridge without assuming Chrome exited.`,
+          );
+        }
+      }
       if (params.name === 'browser_close' || nativeClosed) {
         // Context detach is not Node exit/physical process-tree cleanup.
         closing = true;

@@ -108,6 +108,12 @@ impl ExtensionPeer {
             guard.insert(id, tx);
         }
         let msg = json!({ "id": id, "method": method, "params": params }).to_string();
+        if msg.len() > super::native_host::MAX_OUTBOUND_TO_CHROME {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&id);
+            }
+            return Err("native_messaging_outbound_too_large".to_owned());
+        }
         if self.outbound.send(msg).await.is_err() {
             if let Ok(mut guard) = self.pending.lock() {
                 guard.remove(&id);
@@ -1382,26 +1388,65 @@ async fn restore_favicon_indicator(
     .await;
 }
 
-async fn detach_and_cleanup_tab(
-    peer: &Arc<ExtensionPeer>,
+#[derive(Default)]
+struct TabDetachCleanup {
     tab_id: i64,
-    favicon_script_id: Option<&str>,
+    favicon_script_id: Option<String>,
     cached_context_id: Option<i64>,
-    target_id: Option<&str>,
+    target_id: Option<String>,
     indicator_installed: bool,
     focus_emulated: bool,
-) {
-    if indicator_installed || favicon_script_id.is_some() || cached_context_id.is_some() {
+    file_chooser_intercepted: bool,
+}
+
+impl TabSession {
+    fn detach_cleanup(&self, tab_id: i64) -> TabDetachCleanup {
+        TabDetachCleanup {
+            tab_id,
+            favicon_script_id: self.favicon_script_id.clone(),
+            cached_context_id: self.indicator_context_id,
+            target_id: self
+                .target_info
+                .get("targetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            indicator_installed: self.indicator_installed,
+            focus_emulated: self.focus_emulated,
+            file_chooser_intercepted: self.file_chooser_intercepted,
+        }
+    }
+}
+
+async fn detach_and_cleanup_tab(peer: &Arc<ExtensionPeer>, cleanup: TabDetachCleanup) {
+    let tab_id = cleanup.tab_id;
+    if cleanup.indicator_installed
+        || cleanup.favicon_script_id.is_some()
+        || cleanup.cached_context_id.is_some()
+    {
         restore_favicon_indicator(
             peer,
             tab_id,
-            favicon_script_id,
-            cached_context_id,
-            target_id,
+            cleanup.favicon_script_id.as_deref(),
+            cleanup.cached_context_id,
+            cleanup.target_id.as_deref(),
         )
         .await;
     }
-    if focus_emulated {
+    if cleanup.file_chooser_intercepted {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            peer.call(
+                "debugger.sendCommand",
+                json!({
+                    "tabId": tab_id,
+                    "method": "Page.setInterceptFileChooserDialog",
+                    "params": { "enabled": false }
+                }),
+            ),
+        )
+        .await;
+    }
+    if cleanup.focus_emulated {
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
             peer.call(
@@ -1605,6 +1650,14 @@ async fn end_tab_indicator_activity(state: &Arc<Mutex<RelayState>>, tab_id: i64)
     }
 }
 
+struct PendingExtensionDownload {
+    guid: String,
+    frame_id: Option<String>,
+    begun_emitted: bool,
+    url: String,
+    suggested_filename: String,
+}
+
 struct TabSession {
     session_id: String,
     target_info: Value,
@@ -1613,6 +1666,7 @@ struct TabSession {
     indicator_context_id: Option<i64>,
     indicator_installed: bool,
     focus_emulated: bool,
+    file_chooser_intercepted: bool,
     indicator_active: bool,
     indicator_in_flight: usize,
     indicator_release_gen: u64,
@@ -1639,6 +1693,9 @@ struct RelayState {
     next_session_seq: u64,
     temp_screencast_tabs: HashSet<i64>,
     indicator_idle_timeout: Duration,
+    download_dir: Option<PathBuf>,
+    last_active_tab_id: Option<i64>,
+    pending_downloads: HashMap<i64, PendingExtensionDownload>,
 }
 
 impl RelayState {
@@ -1813,12 +1870,15 @@ async fn attach_tab(
             Ok((target_info, focus_emulated)) => {
                 detach_and_cleanup_tab(
                     &peer,
-                    tab_id,
-                    None,
-                    None,
-                    target_info.get("targetId").and_then(Value::as_str),
-                    false,
-                    focus_emulated,
+                    TabDetachCleanup {
+                        tab_id,
+                        target_id: target_info
+                            .get("targetId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        focus_emulated,
+                        ..Default::default()
+                    },
                 )
                 .await;
             }
@@ -1862,6 +1922,7 @@ async fn attach_tab(
                         indicator_context_id: None,
                         indicator_installed: false,
                         focus_emulated,
+                        file_chooser_intercepted: false,
                         indicator_active: false,
                         indicator_in_flight: 0,
                         indicator_release_gen: 0,
@@ -2149,8 +2210,24 @@ async fn handle_cdp_request(
             "Target.getBrowserContexts" => {
                 return Ok(json!({ "browserContextIds": [] }));
             }
-            "Browser.setDownloadBehavior"
-            | "Target.disposeBrowserContext"
+            "Browser.setDownloadBehavior" => {
+                let behavior = params.get("behavior").and_then(Value::as_str).unwrap_or("");
+                let download_path = params
+                    .get("downloadPath")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from);
+                let mut guard = state.lock().await;
+                match behavior {
+                    "default" => guard.download_dir = None,
+                    "allow" | "allowAndName" if download_path.is_some() => {
+                        guard.download_dir = download_path;
+                    }
+                    _ => {}
+                }
+                return Ok(json!({}));
+            }
+            "Target.disposeBrowserContext"
             | "Browser.close"
             | "Target.activateTarget"
             | "Page.bringToFront" => {
@@ -2281,42 +2358,18 @@ async fn handle_cdp_request(
                 };
                 match found {
                     Some((tab_id, None)) => {
-                        let (peer, relay_id, detached_info) = {
+                        let (peer, relay_id, cleanup) = {
                             let mut guard = state.lock().await;
-                            let info = guard.tab_sessions.get(&tab_id).map(|ts| {
-                                (
-                                    ts.favicon_script_id.clone(),
-                                    ts.indicator_context_id,
-                                    ts.target_info
-                                        .get("targetId")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
-                                    ts.indicator_installed,
-                                    ts.focus_emulated,
-                                )
-                            });
+                            let info = guard
+                                .tab_sessions
+                                .get(&tab_id)
+                                .map(|ts| ts.detach_cleanup(tab_id));
                             guard.detach_tab(tab_id);
                             guard.owned_tabs.remove(&tab_id);
                             (guard.peer.clone(), guard.relay_id, info)
                         };
-                        if let Some((
-                            script_id,
-                            ctx_id,
-                            target_id,
-                            indicator_installed,
-                            focus_emulated,
-                        )) = detached_info
-                        {
-                            detach_and_cleanup_tab(
-                                &peer,
-                                tab_id,
-                                script_id.as_deref(),
-                                ctx_id,
-                                target_id.as_deref(),
-                                indicator_installed,
-                                focus_emulated,
-                            )
-                            .await;
+                        if let Some(cleanup) = cleanup {
+                            detach_and_cleanup_tab(&peer, cleanup).await;
                         }
                         peer.release_relay_tabs(relay_id, &[tab_id]);
                         return Ok(json!({}));
@@ -2489,17 +2542,44 @@ async fn handle_cdp_request(
             }
         }
     }
-    let (peer, target) = {
+    let (peer, target, passive_focus_already_pending) = {
         let guard = state.lock().await;
-        (guard.peer.clone(), guard.find_tab_by_session(sid))
+        let found = guard.find_tab_by_session(sid);
+        let skip_focus = found.as_ref().is_some_and(|(tab_id, child_sid)| {
+            child_sid.is_none()
+                && method == "Emulation.setFocusEmulationEnabled"
+                && params.get("enabled").and_then(Value::as_bool) == Some(true)
+                && guard
+                    .tab_sessions
+                    .get(tab_id)
+                    .is_some_and(|ts| !ts.focus_emulated)
+        });
+        (guard.peer.clone(), found, skip_focus)
     };
+    if passive_focus_already_pending {
+        return Ok(json!({}));
+    }
     let Some((tab_id, child_sid)) = target else {
         return Err(format!("No tab found for sessionId: {sid}"));
     };
     let track_activity = child_sid.is_none() && is_active_control_cdp_method(method);
     if track_activity {
+        state.lock().await.last_active_tab_id = Some(tab_id);
         begin_tab_indicator_activity(state, tab_id).await;
     }
+    let file_chooser_toggle =
+        if child_sid.is_none() && method == "Page.setInterceptFileChooserDialog" {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if enabled && let Some(ts) = state.lock().await.tab_sessions.get_mut(&tab_id) {
+                ts.file_chooser_intercepted = true;
+            }
+            Some(enabled)
+        } else {
+            None
+        };
     if method == "Input.dispatchMouseEvent"
         && child_sid.is_none()
         && let (Some(x), Some(y)) = (
@@ -2590,6 +2670,12 @@ async fn handle_cdp_request(
     } else {
         peer.call("debugger.sendCommand", rpc).await
     };
+    if file_chooser_toggle == Some(false)
+        && res.is_ok()
+        && let Some(ts) = state.lock().await.tab_sessions.get_mut(&tab_id)
+    {
+        ts.file_chooser_intercepted = false;
+    }
     if track_activity {
         end_tab_indicator_activity(state, tab_id).await;
     }
@@ -2789,6 +2875,186 @@ async fn handle_extension_event(
                 }
             }
         }
+        "chrome.downloads.onCreated" | "chrome.downloads.onDeterminingFilename" => {
+            let Some(arr) = params.as_array() else { return };
+            let Some(item) = arr.first() else { return };
+            let Some(download_id) = item.get("id").and_then(Value::as_i64) else {
+                return;
+            };
+            let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+            let raw_filename = item.get("filename").and_then(Value::as_str).unwrap_or("");
+            let suggested_name = Path::new(raw_filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty());
+            let mut guard = state.lock().await;
+            let active_tab = guard
+                .last_active_tab_id
+                .filter(|id| guard.tab_sessions.contains_key(id))
+                .or_else(|| guard.tab_sessions.keys().max().copied());
+            let frame_id = active_tab
+                .and_then(|tid| guard.tab_sessions.get(&tid))
+                .and_then(|ts| ts.target_info.get("targetId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut emit_begin = None;
+            {
+                let entry = guard
+                    .pending_downloads
+                    .entry(download_id)
+                    .or_insert_with(|| PendingExtensionDownload {
+                        guid: format!("ext-dl-{download_id}"),
+                        frame_id: frame_id.clone(),
+                        begun_emitted: false,
+                        url: String::new(),
+                        suggested_filename: "download".to_owned(),
+                    });
+                if entry.frame_id.is_none() {
+                    entry.frame_id = frame_id;
+                }
+                if !url.is_empty() {
+                    entry.url = url.to_owned();
+                }
+                if let Some(name) = suggested_name {
+                    entry.suggested_filename = name.to_owned();
+                }
+                if !entry.begun_emitted
+                    && event == "chrome.downloads.onDeterminingFilename"
+                    && let Some(fid) = entry.frame_id.clone()
+                {
+                    entry.begun_emitted = true;
+                    emit_begin = Some(json!({
+                        "method": "Browser.downloadWillBegin",
+                        "params": {
+                            "frameId": fid,
+                            "guid": entry.guid.clone(),
+                            "url": entry.url.clone(),
+                            "suggestedFilename": entry.suggested_filename.clone(),
+                        }
+                    }));
+                }
+            }
+            if let Some(msg) = emit_begin {
+                guard.emit_cdp(msg);
+            }
+        }
+        "chrome.downloads.onChanged" => {
+            let Some(arr) = params.as_array() else { return };
+            let Some(item) = arr.first() else { return };
+            let Some(download_id) = item.get("id").and_then(Value::as_i64) else {
+                return;
+            };
+            let dl_state = item.get("state").and_then(Value::as_str).unwrap_or("");
+            if dl_state != "complete" && dl_state != "interrupted" {
+                return;
+            }
+            let src_filename = item
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let item_url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let total_bytes = item
+                .get("totalBytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let received_bytes = item
+                .get("bytesReceived")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let (cdp_out, download_dir, guid) = {
+                let mut guard = state.lock().await;
+                let fallback_tab = guard
+                    .last_active_tab_id
+                    .filter(|id| guard.tab_sessions.contains_key(id))
+                    .or_else(|| guard.tab_sessions.keys().max().copied());
+                let fallback_frame_id = fallback_tab
+                    .and_then(|tid| guard.tab_sessions.get(&tid))
+                    .and_then(|ts| ts.target_info.get("targetId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let entry = guard
+                    .pending_downloads
+                    .remove(&download_id)
+                    .unwrap_or_else(|| PendingExtensionDownload {
+                        guid: format!("ext-dl-{download_id}"),
+                        frame_id: fallback_frame_id.clone(),
+                        begun_emitted: false,
+                        url: item_url.clone().unwrap_or_default(),
+                        suggested_filename: src_filename
+                            .as_deref()
+                            .and_then(|p| Path::new(p).file_name())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("download")
+                            .to_owned(),
+                    });
+                if !entry.begun_emitted
+                    && let Some(fid) = entry.frame_id.or(fallback_frame_id)
+                {
+                    let suggested = src_filename
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name())
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&entry.suggested_filename);
+                    guard.emit_cdp(json!({
+                        "method": "Browser.downloadWillBegin",
+                        "params": {
+                            "frameId": fid,
+                            "guid": entry.guid,
+                            "url": item_url.unwrap_or(entry.url),
+                            "suggestedFilename": suggested,
+                        }
+                    }));
+                }
+                (
+                    guard.cdp_out.clone(),
+                    guard.download_dir.clone(),
+                    entry.guid,
+                )
+            };
+            let final_state = if dl_state == "complete" {
+                let mut copied = true;
+                if let (Some(dir), Some(src)) = (download_dir.as_ref(), src_filename.as_deref()) {
+                    let dst = dir.join(&guid);
+                    if tokio::fs::create_dir_all(dir).await.is_err()
+                        || tokio::fs::copy(src, &dst).await.is_err()
+                    {
+                        copied = false;
+                    }
+                }
+                if copied { "completed" } else { "canceled" }
+            } else {
+                "canceled"
+            };
+            let (total, received) = if final_state == "completed" {
+                (
+                    total_bytes.max(received_bytes),
+                    received_bytes.max(total_bytes),
+                )
+            } else {
+                (total_bytes, received_bytes)
+            };
+            let _ = cdp_out.send(
+                json!({
+                    "method": "Browser.downloadProgress",
+                    "params": {
+                        "guid": guid,
+                        "totalBytes": total,
+                        "receivedBytes": received,
+                        "state": final_state,
+                    }
+                })
+                .to_string(),
+            );
+        }
         _ => {}
     }
 }
@@ -2878,6 +3144,9 @@ async fn run_cdp_relay_session(
         next_session_seq: 0,
         temp_screencast_tabs: HashSet::new(),
         indicator_idle_timeout,
+        download_dir: None,
+        last_active_tab_id: None,
+        pending_downloads: HashMap::new(),
     }));
 
     let (pong_flush_tx, mut pong_flush_rx) = mpsc::unbounded_channel::<()>();
@@ -2986,31 +3255,12 @@ async fn run_cdp_relay_session(
     .await;
     peer.unsubscribe_events(relay_id);
 
-    struct AttachedTabCleanup {
-        tab_id: i64,
-        favicon_script_id: Option<String>,
-        cached_ctx: Option<i64>,
-        target_id: Option<String>,
-        indicator_installed: bool,
-        focus_emulated: bool,
-    }
-    let attached_tabs: Vec<AttachedTabCleanup> = {
+    let attached_tabs: Vec<TabDetachCleanup> = {
         let mut guard = state.lock().await;
         let attached = guard
             .tab_sessions
             .iter()
-            .map(|(tab_id, ts)| AttachedTabCleanup {
-                tab_id: *tab_id,
-                favicon_script_id: ts.favicon_script_id.clone(),
-                cached_ctx: ts.indicator_context_id,
-                target_id: ts
-                    .target_info
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                indicator_installed: ts.indicator_installed,
-                focus_emulated: ts.focus_emulated,
-            })
+            .map(|(tab_id, ts)| ts.detach_cleanup(*tab_id))
             .collect();
         guard.owned_tabs.clear();
         guard.tab_sessions.clear();
@@ -3019,16 +3269,7 @@ async fn run_cdp_relay_session(
     let cleanup_futs = attached_tabs.into_iter().map(|entry| {
         let peer = peer.clone();
         async move {
-            detach_and_cleanup_tab(
-                &peer,
-                entry.tab_id,
-                entry.favicon_script_id.as_deref(),
-                entry.cached_ctx,
-                entry.target_id.as_deref(),
-                entry.indicator_installed,
-                entry.focus_emulated,
-            )
-            .await;
+            detach_and_cleanup_tab(&peer, entry).await;
         }
     });
     let _ = tokio::time::timeout(
