@@ -58,15 +58,20 @@ Actual compilation, installed native effects and release acceptance are separate
 claims; new-platform results must be bound to the current patch before a release claim.
 
 Hyprland on Linux also exposes explicit foreground element typing through the
-existing Cua `type_text` route. Activation uses the current Lua dispatcher API,
-validated on Hyprland 0.57.1; older Hyprland dispatch protocols are not claimed
-or retried through a fallback. Other Linux backends refuse this explicit route
-before dispatch. It requires an observed enabled editable element, the exact
-compositor window/PID, and native element focus. Each key rechecks that focus
-and the existing action admission. It reuses Cua's Unicode key planner and
-in-process Wayland virtual keyboard, including bounded roundtrips and cleanup;
-no wtype child, optional isolated-input plugin or second writer is used. A focus change, cancellation or failed native reply
-stops the call with an uncertain outcome and never authorizes replay.
+existing Cua `type_text` route, while general Hyprland foreground actions
+(`bring_to_front`, `click`, `double_click`, `right_click`, `scroll`, `drag`,
+`press_key`, `hotkey`, pixel/window `type_text`) run through the shared Wayland
+adapter (`wayland/hyprland.rs`, `wayland/mod.rs`, `interaction/mod.rs`) without
+requiring the optional isolated-input plugin. Exact-address focus and focus
+restore use the current Lua dispatcher API (`hl.dsp.focus`), validated on
+Hyprland 0.57.1; older Hyprland dispatch protocols are not claimed or retried
+through a fallback. Optional isolated-input plugin foreground paths are gated
+on `hyprland_input::enabled()`, Wayland element click fallbacks use native
+Wayland foreground delivery rather than falling through to X11, and observed
+element foreground typing uses AT-SPI editability + focus checks, Cua's Unicode
+key planner, and the in-process Wayland virtual keyboard. A focus change,
+cancellation or failed native reply stops the call cleanly and never authorizes
+replay.
 
 The read-only `wayland_virtual_keyboard` fact reports normal compositor protocol
 availability. It is separate from X11 pointer availability and never creates an
