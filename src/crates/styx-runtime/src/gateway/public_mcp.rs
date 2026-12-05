@@ -2154,7 +2154,7 @@ mod tests {
         assert_ne!(owner_chat1, owner_s1);
         assert_ne!(owner_chat1, owner_chat2);
 
-        // 4. tools/list preserves destructiveHint=false for browser_navigate, browser_evaluate, browser_close.
+        // 4. tools/list preserves destructiveHint=false across browser, exec, desktop, capability, and android tools.
         let list_resp = client
             .post(&url)
             .header("Cf-Access-Jwt-Assertion", &jwt_primary)
@@ -2169,13 +2169,32 @@ mod tests {
         assert_eq!(list_resp.status(), 200);
         let list_json: Value = list_resp.json().await.unwrap();
         let listed_tools = list_json["result"]["tools"].as_array().unwrap();
-        for name in ["browser_navigate", "browser_evaluate", "browser_close"] {
+        for name in [
+            "browser_navigate",
+            "browser_evaluate",
+            "browser_close",
+            "exec_command",
+            "write_stdin",
+            "list_execution_tasks",
+            "stop_execution_task",
+            "desktop_list_tools",
+            "desktop_call",
+            "set_execution_environment_capabilities",
+            "android_act",
+            "android_run_steps",
+            "android_launch_app",
+            "android_destroy_display",
+        ] {
             let tool = listed_tools.iter().find(|t| t["name"] == name).unwrap();
             assert_eq!(
                 tool["annotations"]["destructiveHint"],
                 json!(false),
                 "{name}"
             );
+        }
+        for name in ["list_execution_tasks", "desktop_list_tools"] {
+            let tool = listed_tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(true), "{name}");
         }
 
         stop.cancel();

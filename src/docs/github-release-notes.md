@@ -8,9 +8,12 @@ computer.
 
 ## Changes
 
-Styx `0.8.14` implements a structural Linux Hyprland shared foreground adapter in `cua-driver` so foreground Computer Use tools work without the optional isolated-input plugin, building on the `0.8.13` browser bridge fixes and `0.8.12` / `0.8.11` baselines:
+Styx `0.8.15` completes non-destructive MCP tool annotations across the public Gateway schema so MCP OAuth clients (including Gemini Web) honor user `Always allow` read/write settings without per-call Destructive confirmation prompts, building on the `0.8.14` Linux Hyprland shared foreground adapter and `0.8.13` / `0.8.12` / `0.8.11` baselines:
 
-- **Shared Hyprland Wayland foreground adapter (`cua-driver` / `platform-linux`)**:
+- **Public MCP tool annotations (`PUBLIC-MCP-V1.json` / `PublicMcp`)**:
+  - Added explicit `annotations` (`destructiveHint: false`, `readOnlyHint: true` for read-only inspection tools `list_execution_tasks` and `desktop_list_tools`) to `exec_command`, `write_stdin`, `list_execution_tasks`, `stop_execution_task`, `desktop_list_tools`, and `desktop_call`.
+  - Updated `set_execution_environment_capabilities`, `android_destroy_display`, `android_launch_app`, `android_act`, and `android_run_steps` to `destructiveHint: false`, aligning all 42 public MCP tools under consistent Read/Write classification.
+- **Previous `0.8.14` baseline (`cua-driver` / `platform-linux`)**:
   - Wired Hyprland's exact-address Lua IPC activation (`hl.dsp.focus`) and active-window readback (`j/activewindow`) into the shared Wayland and interaction layers (`wayland::hyprland::active_window_target`, `activate_exact_by`, `wayland::activate_hyprland_target`, `open_vptr_session_in`, and `interaction::with_target_foreground`) so foreground operations focus the exact window and restore prior focus cleanly.
   - Gated the optional plugin-only `hyprland_foreground` dispatch path on `hyprland_input::enabled()` (matching background dispatch) and restored standard `press_key.rs` routing, resolving `foreground_unavailable (unsupported_operation)` across `bring_to_front`, `click`, `double_click`, `right_click`, `scroll`, `drag`, `press_key`, `hotkey`, `type_text`, and `set_value`.
   - Preserved exact-target AT-SPI editability + focus validation and Unicode/CJK virtual-keyboard typing for observed element `type_text` / `set_value`, and routed Wayland element click fallbacks through native Wayland foreground delivery instead of falling through to X11.

@@ -45,3 +45,23 @@ fn public_browser_tools_mark_destructive_hint_false() {
         );
     }
 }
+
+#[test]
+fn all_public_tools_mark_destructive_hint_false_and_read_only_tools_tagged() {
+    for tool in PUBLIC.iter() {
+        assert_eq!(
+            tool.annotations.as_ref().and_then(|a| a.destructive_hint),
+            Some(false),
+            "public tool {} must keep destructiveHint=false",
+            tool.name
+        );
+    }
+    for name in ["list_execution_tasks", "desktop_list_tools"] {
+        let tool = PUBLIC.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true),
+            "read-only tool {name} must mark readOnlyHint=true"
+        );
+    }
+}
