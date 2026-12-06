@@ -18,7 +18,8 @@
             "type": "string"
           },
           "workdir": {
-            "type": "string"
+            "type": "string",
+            "description": "Working directory for the command (supports absolute paths, relative paths, and ~ home expansion)."
           },
           "shell": {
             "type": "string"
@@ -34,7 +35,8 @@
             "description": "Milliseconds to wait for command output/completion before returning a pending session_id (default 10000, max 60000)."
           },
           "max_output_tokens": {
-            "type": "number"
+            "type": "number",
+            "description": "Maximum output budget in tokens (1-10000, default 10000 ≈ 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
           },
           "environment_id": {
             "type": "string",
@@ -101,7 +103,8 @@
             "description": "Milliseconds to wait for output/completion (default 10000 when chars is empty, 250 when sending chars; max 60000)."
           },
           "max_output_tokens": {
-            "type": "number"
+            "type": "number",
+            "description": "Maximum output budget in tokens (1-10000, default 10000 ≈ 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
           },
           "environment_id": {
             "type": "string",

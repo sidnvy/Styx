@@ -86,10 +86,11 @@ fn decode<T: serde::de::DeserializeOwned>(
             *value = json!(f as u64);
         }
     }
-    // Explicit null is not an omitted optional field in the frozen JS contract.
+    // Tolerate explicit JSON `null` for optional fields (deserialized as `None`);
+    // required non-Option fields and unknown keys still fail deserialization.
     if args
         .values()
-        .any(|v| v.is_null() || v.as_str().is_some_and(|s| s.contains('\0')))
+        .any(|v| v.as_str().is_some_and(|s| s.contains('\0')))
     {
         return Err("invalid_arguments");
     }
@@ -176,7 +177,10 @@ impl NativeExecDefaults {
         };
         let cwd_file_uri = match &a.workdir {
             None => self.cwd_file_uri.clone(),
-            Some(path) => resolve_native_cwd(&self.cwd_file_uri, path, windows)?,
+            Some(path) => {
+                let expanded = expand_workdir_tilde(path, &self.environment, windows)?;
+                resolve_native_cwd(&self.cwd_file_uri, &expanded, windows)?
+            }
         };
         let uri = url::Url::parse(&cwd_file_uri).map_err(|_| "invalid_workdir")?;
         if uri.scheme() != "file"
@@ -266,6 +270,41 @@ fn native_file_uri(path: &str, windows: bool) -> Result<String, &'static str> {
     }
     Ok(uri.into())
 }
+fn expand_workdir_tilde(
+    path: &str,
+    env: &BTreeMap<String, String>,
+    windows: bool,
+) -> Result<String, &'static str> {
+    if path.contains('\0') {
+        return Err("invalid_workdir");
+    }
+    let rest = if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/")
+            .or_else(|| windows.then(|| path.strip_prefix("~\\")).flatten())
+    };
+    let Some(rest) = rest else {
+        return Ok(path.to_owned());
+    };
+    let home = if windows {
+        env.get("USERPROFILE").or_else(|| env.get("HOME"))
+    } else {
+        env.get("HOME")
+    }
+    .map(String::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && !s.contains('\0'))
+    .ok_or("invalid_workdir")?;
+    let base = home.trim_end_matches(['/', '\\']);
+    let sep = if windows { '\\' } else { '/' };
+    if rest.is_empty() {
+        Ok(base.to_owned())
+    } else {
+        Ok(format!("{base}{sep}{rest}"))
+    }
+}
+
 fn resolve_native_cwd(base: &str, path: &str, windows: bool) -> Result<String, &'static str> {
     if path.contains('\0') {
         return Err("invalid_workdir");
@@ -426,7 +465,8 @@ impl PairedGatewayBackend {
             .and_then(|s| serde_json::value::to_raw_value(&s).map_err(|_| "invalid_arguments"))
         {
             Ok(s) if s.get().len() <= 128 * 1024 => s,
-            _ => return failure("invalid_arguments", None, false),
+            Ok(_) => return failure("invalid_arguments", None, false),
+            Err(code) => return failure(code, None, false),
         };
         self.task_call(
             &binding,
