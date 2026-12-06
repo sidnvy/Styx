@@ -8,6 +8,12 @@ computer.
 
 ## Changes
 
+Styx `0.8.20` settles already-exited tasks passively in `list_execution_tasks`, building on `0.8.19`, `0.8.18`, and `0.8.17`:
+
+- **Passive exited-task completion reporting (`exec_tasks` / `CodexStdio`)**:
+  - Added read-only `observed_exit_code` lookup on retained `process/exited` observations so `list_execution_tasks` reports `"status": "completed"` and the real `"exit_code"` once a background command has exited—even if the caller never calls `write_stdin` again—while preserving buffered output for any subsequent `write_stdin` read and keeping unknown history sticky.
+- **Previous `0.8.19` baseline**:
+
 Styx `0.8.19` hardens autonomous Task / Work mode large-output draining and systemd `~` home expansion, building on `0.8.18` and `0.8.17`:
 
 - **End-to-end head+tail drain within `yield_time_ms` (`exec_tasks`)**:

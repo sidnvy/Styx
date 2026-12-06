@@ -514,6 +514,34 @@ impl CodexStdio {
         }
         Ok(handle)
     }
+    /// Read-only inspection of an already observed native `process/exited` event.
+    /// Does not probe the executor, consume buffered output, or retire records.
+    pub(crate) fn observed_exit_code(
+        &self,
+        owner: &OwnerLease,
+        operation: &OperationId,
+    ) -> Option<i32> {
+        let handle = self
+            .operations
+            .lock()
+            .expect("operation mutex")
+            .get(operation)
+            .cloned()?;
+        let resource = self
+            .records
+            .lock()
+            .expect("records mutex")
+            .get(&handle.process_id)
+            .cloned()?;
+        if &resource.owner != owner || resource.handle != handle {
+            return None;
+        }
+        let obs = self.rpc.observation(&handle.process_id)?;
+        if obs.invalid || obs.lost {
+            return None;
+        }
+        obs.exited.map(|(_, code)| code)
+    }
     pub async fn read(
         &self,
         owner: &OwnerLease,
