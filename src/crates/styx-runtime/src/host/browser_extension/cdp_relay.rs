@@ -58,6 +58,43 @@ pub enum TabGroupCloseOutcome {
     NotFound,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserExtensionProfileStatus {
+    #[serde(rename = "profileId")]
+    pub profile_id: String,
+    #[serde(rename = "profileLabel", skip_serializing_if = "Option::is_none")]
+    pub profile_label: Option<String>,
+    #[serde(rename = "browserLabel")]
+    pub browser_label: String,
+    #[serde(rename = "connectedTabs")]
+    pub connected_tabs: usize,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct ProfileSnapshot {
+    pub(crate) profile_id: String,
+    pub(crate) profile_label: Option<String>,
+    pub(crate) browser_label: String,
+    pub(crate) user_agent: String,
+    pub(crate) connected_tabs: usize,
+    pub(crate) connected_seq: u64,
+}
+
+fn normalize_profile_id(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => val.to_owned(),
+        None => "default".to_owned(),
+    }
+}
+
+fn normalize_profile_label(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TabDescriptor {
     id: i64,
@@ -82,6 +119,9 @@ fn default_group_id() -> i64 {
 }
 
 struct ExtensionPeer {
+    profile_id: String,
+    profile_label: StdMutex<Option<String>>,
+    connected_seq: u64,
     browser_label: String,
     user_agent: String,
     outbound: mpsc::Sender<String>,
@@ -273,19 +313,54 @@ impl ExtensionPeer {
             guard.remove(key);
         }
     }
+
+    fn current_profile_label(&self) -> Option<String> {
+        self.profile_label
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn set_profile_label(&self, next_label: Option<String>) {
+        if let Ok(mut guard) = self.profile_label.lock() {
+            *guard = next_label;
+        }
+    }
+
+    fn connected_tab_count(&self) -> usize {
+        self.initial_tabs.lock().map(|tabs| tabs.len()).unwrap_or(0)
+    }
+
+    fn snapshot(&self) -> ProfileSnapshot {
+        ProfileSnapshot {
+            profile_id: self.profile_id.clone(),
+            profile_label: self.current_profile_label(),
+            browser_label: self.browser_label.clone(),
+            user_agent: self.user_agent.clone(),
+            connected_tabs: self.connected_tab_count(),
+            connected_seq: self.connected_seq,
+        }
+    }
 }
 
 /// Host-owned listener for the Chrome Extension Native Messaging bridge and
 /// single-use loopback CDP WebSocket sessions.
+#[derive(Clone, Debug)]
+struct PendingWsSession {
+    scope: CdpSessionScope,
+    profile_id: String,
+}
+
 pub struct BrowserExtensionBridge {
     state_dir: PathBuf,
     ipc_port: u16,
     ws_port: u16,
     token: String,
     cancel: CancellationToken,
-    peer: Mutex<Option<Arc<ExtensionPeer>>>,
-    peer_info: StdMutex<Option<(String, String)>>,
-    pending_ws_tokens: StdMutex<HashMap<String, CdpSessionScope>>,
+    peers: Mutex<HashMap<String, Arc<ExtensionPeer>>>,
+    profile_snapshots: StdMutex<BTreeMap<String, ProfileSnapshot>>,
+    pending_ws_tokens: StdMutex<HashMap<String, PendingWsSession>>,
+    next_profile_seq: AtomicU64,
     next_external_group_seq: AtomicU64,
     indicator_idle_ms: AtomicU64,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
@@ -333,9 +408,10 @@ impl BrowserExtensionBridge {
             ws_port,
             token,
             cancel: cancel.clone(),
-            peer: Mutex::new(None),
-            peer_info: StdMutex::new(None),
+            peers: Mutex::new(HashMap::new()),
+            profile_snapshots: StdMutex::new(BTreeMap::new()),
             pending_ws_tokens: StdMutex::new(HashMap::new()),
+            next_profile_seq: AtomicU64::new(1),
             next_external_group_seq: AtomicU64::new(1),
             indicator_idle_ms: AtomicU64::new(DEFAULT_INDICATOR_IDLE_TIMEOUT_MS),
             tasks: StdMutex::new(Vec::new()),
@@ -372,17 +448,134 @@ impl BrowserExtensionBridge {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.peer_info
+        self.profile_snapshots
             .lock()
             .ok()
-            .is_some_and(|info| info.is_some())
+            .is_some_and(|snaps| !snaps.is_empty())
     }
 
     pub fn browser_label(&self) -> Option<String> {
-        self.peer_info
-            .lock()
+        self.browser_label_for_profile(None)
+    }
+
+    pub fn browser_label_for_profile(&self, profile: Option<&str>) -> Option<String> {
+        self.resolve_snapshot(profile)
             .ok()
-            .and_then(|info| info.as_ref().map(|(label, _)| label.clone()))
+            .map(|snap| snap.browser_label)
+    }
+
+    pub fn profiles(&self) -> Vec<BrowserExtensionProfileStatus> {
+        let Ok(snaps) = self.profile_snapshots.lock() else {
+            return Vec::new();
+        };
+        snaps
+            .values()
+            .map(|snap| BrowserExtensionProfileStatus {
+                profile_id: snap.profile_id.clone(),
+                profile_label: snap.profile_label.clone(),
+                browser_label: snap.browser_label.clone(),
+                connected_tabs: snap.connected_tabs,
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve_snapshot(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<ProfileSnapshot, String> {
+        let snaps = self
+            .profile_snapshots
+            .lock()
+            .map_err(|_| "extension_profile_snapshots_poisoned".to_owned())?;
+        if snaps.is_empty() {
+            return Err("extension_not_connected".to_owned());
+        }
+        if let Some(target) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(exact) = snaps.get(target) {
+                return Ok(exact.clone());
+            }
+            let lower = target.to_ascii_lowercase();
+            let label_matches: Vec<ProfileSnapshot> = snaps
+                .values()
+                .filter(|s| {
+                    s.profile_label
+                        .as_deref()
+                        .is_some_and(|lbl| lbl.eq_ignore_ascii_case(&lower))
+                })
+                .cloned()
+                .collect();
+            if label_matches.len() == 1 {
+                return Ok(label_matches.into_iter().next().unwrap());
+            }
+            let connected_list: Vec<String> = snaps
+                .keys()
+                .map(
+                    |id| match snaps.get(id).and_then(|s| s.profile_label.as_deref()) {
+                        Some(lbl) => format!("{id} ({lbl})"),
+                        None => id.clone(),
+                    },
+                )
+                .collect();
+            if label_matches.len() > 1 {
+                return Err(format!(
+                    "ambiguous_profile_label:{target};connected=[{}]",
+                    connected_list.join(", ")
+                ));
+            }
+            return Err(format!(
+                "profile_not_found:{target};connected=[{}]",
+                connected_list.join(", ")
+            ));
+        }
+        if snaps.len() == 1 {
+            return Ok(snaps.values().next().unwrap().clone());
+        }
+        if let Some(default_snap) = snaps.get("default") {
+            return Ok(default_snap.clone());
+        }
+        if let Some(primary) = snaps.values().min_by_key(|s| s.connected_seq) {
+            return Ok(primary.clone());
+        }
+        Err("extension_not_connected".to_owned())
+    }
+
+    async fn resolve_peer(&self, profile: Option<&str>) -> Result<Arc<ExtensionPeer>, String> {
+        let snap = self.resolve_snapshot(profile)?;
+        let guard = self.peers.lock().await;
+        guard
+            .get(&snap.profile_id)
+            .cloned()
+            .ok_or_else(|| "extension_not_connected".to_owned())
+    }
+
+    async fn resolve_peer_for_tab_group(
+        &self,
+        profile: Option<&str>,
+        session_key: &str,
+    ) -> Option<Arc<ExtensionPeer>> {
+        if let Some(target) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_peer(Some(target)).await.ok();
+        }
+        {
+            let guard = self.peers.lock().await;
+            let mut matching: Vec<Arc<ExtensionPeer>> = guard
+                .values()
+                .filter(|peer| peer.remembered_tab_group_id(session_key).is_some())
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                matching.sort_by_key(|peer| peer.connected_seq);
+                return matching.into_iter().next();
+            }
+        }
+        self.resolve_peer(None).await.ok()
+    }
+
+    fn refresh_snapshot_for_peer(&self, peer: &ExtensionPeer) {
+        let snap = peer.snapshot();
+        if let Ok(mut snaps) = self.profile_snapshots.lock() {
+            snaps.insert(snap.profile_id.clone(), snap);
+        }
     }
 
     /// Mints a single-use loopback CDP WebSocket endpoint for `worker.mjs`.
@@ -405,15 +598,29 @@ impl BrowserExtensionBridge {
         &self,
         scope: CdpSessionScope,
     ) -> Result<(String, String), ErrorCategory> {
-        if !self.is_connected() {
-            return Err(ErrorCategory::CapabilityUnsupported);
-        }
+        self.open_cdp_session_for_profile(None, scope)
+    }
+
+    pub fn open_cdp_session_for_profile(
+        &self,
+        profile: Option<&str>,
+        scope: CdpSessionScope,
+    ) -> Result<(String, String), ErrorCategory> {
+        let snap = self
+            .resolve_snapshot(profile)
+            .map_err(|_| ErrorCategory::CapabilityUnsupported)?;
         let id = uuid::Uuid::new_v4().to_string();
         let path = format!("/devtools/browser/{id}");
         self.pending_ws_tokens
             .lock()
             .map_err(|_| ErrorCategory::ResultUnknown)?
-            .insert(path.clone(), scope);
+            .insert(
+                path.clone(),
+                PendingWsSession {
+                    scope,
+                    profile_id: snap.profile_id.clone(),
+                },
+            );
         Ok((
             format!("ws://127.0.0.1:{}{}", self.ws_port, path),
             format!("http://127.0.0.1:{}/cdp/{id}", self.ws_port),
@@ -454,7 +661,15 @@ impl BrowserExtensionBridge {
     }
 
     pub async fn park_tab_group(&self, session_key: &str) -> TabGroupParkOutcome {
-        let Some(peer) = self.peer.lock().await.clone() else {
+        self.park_tab_group_for_profile(None, session_key).await
+    }
+
+    pub async fn park_tab_group_for_profile(
+        &self,
+        profile: Option<&str>,
+        session_key: &str,
+    ) -> TabGroupParkOutcome {
+        let Some(peer) = self.resolve_peer_for_tab_group(profile, session_key).await else {
             return TabGroupParkOutcome::Missing;
         };
         let Some(gid) = peer.remembered_tab_group_id(session_key) else {
@@ -515,7 +730,17 @@ impl BrowserExtensionBridge {
         session_key: &str,
         skip_if_active: bool,
     ) -> TabGroupCloseOutcome {
-        let Some(peer) = self.peer.lock().await.clone() else {
+        self.close_tab_group_for_profile(None, session_key, skip_if_active)
+            .await
+    }
+
+    pub async fn close_tab_group_for_profile(
+        &self,
+        profile: Option<&str>,
+        session_key: &str,
+        skip_if_active: bool,
+    ) -> TabGroupCloseOutcome {
+        let Some(peer) = self.resolve_peer_for_tab_group(profile, session_key).await else {
             return TabGroupCloseOutcome::NotFound;
         };
         let Some(gid) = peer.remembered_tab_group_id(session_key) else {
@@ -560,12 +785,16 @@ impl BrowserExtensionBridge {
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         let _ = std::fs::remove_file(bridge_file_path(&self.state_dir));
-        if let Some(peer) = self.peer.lock().await.take() {
+        let drained: Vec<Arc<ExtensionPeer>> = {
+            let mut guard = self.peers.lock().await;
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for peer in drained {
             peer.shutdown.cancel();
             peer.clear_pending();
         }
-        if let Ok(mut info) = self.peer_info.lock() {
-            *info = None;
+        if let Ok(mut snaps) = self.profile_snapshots.lock() {
+            snaps.clear();
         }
         let handles: Vec<JoinHandle<()>> = self
             .tasks
@@ -614,7 +843,24 @@ impl BrowserExtensionBridge {
         }
         match auth.get("type").and_then(Value::as_str) {
             Some("auth") => {}
+            Some("status") => {
+                let reply = json!({
+                    "type": "status_ok",
+                    "connected": self.is_connected(),
+                    "browser": self.browser_label(),
+                    "profiles": self.profiles(),
+                });
+                let line = format!("{reply}\n");
+                let _ = write_half.write_all(line.as_bytes()).await;
+                let _ = write_half.flush().await;
+                return;
+            }
             Some("open_cdp_session") => {
+                let requested_profile = auth
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let mode = auth
                     .get("mode")
                     .and_then(Value::as_str)
@@ -638,16 +884,24 @@ impl BrowserExtensionBridge {
                         .map(|s| s.chars().take(64).collect::<String>());
                     self.next_auto_tab_group_scope(title, color, session_key)
                 };
-                let reply = match self.open_cdp_session_with_details(scope) {
-                    Ok((ws_endpoint, http_base_url)) => json!({
-                        "type": "cdp_session_ok",
-                        "wsEndpoint": ws_endpoint,
-                        "httpBaseUrl": http_base_url,
-                        "browser": self.browser_label(),
-                    }),
-                    Err(_) => json!({
+                let reply = match self.resolve_snapshot(requested_profile) {
+                    Ok(snap) => match self.open_cdp_session_for_profile(requested_profile, scope) {
+                        Ok((ws_endpoint, http_base_url)) => json!({
+                            "type": "cdp_session_ok",
+                            "wsEndpoint": ws_endpoint,
+                            "httpBaseUrl": http_base_url,
+                            "browser": snap.browser_label,
+                            "profileId": snap.profile_id,
+                            "profileLabel": snap.profile_label,
+                        }),
+                        Err(_) => json!({
+                            "type": "cdp_session_error",
+                            "error": "extension_not_connected",
+                        }),
+                    },
+                    Err(err_msg) => json!({
                         "type": "cdp_session_error",
-                        "error": "extension_not_connected",
+                        "error": err_msg,
                     }),
                 };
                 let line = format!("{reply}\n");
@@ -712,6 +966,12 @@ impl BrowserExtensionBridge {
                     };
                     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                     if event == "extension.hello" {
+                        let profile_id = normalize_profile_id(
+                            params.get("profileId").and_then(Value::as_str),
+                        );
+                        let profile_label = normalize_profile_label(
+                            params.get("profileLabel").and_then(Value::as_str),
+                        );
                         let browser_label = params
                             .get("browser")
                             .and_then(Value::as_str)
@@ -726,9 +986,26 @@ impl BrowserExtensionBridge {
                             params.get("tabs").cloned().unwrap_or_else(|| json!([])),
                         )
                         .unwrap_or_default();
-                        if active_peer.is_none() {
+
+                        let same_connection_refresh = active_peer
+                            .as_ref()
+                            .is_some_and(|cur| cur.profile_id == profile_id);
+
+                        if same_connection_refresh {
+                            if let Some(peer) = &active_peer {
+                                peer.set_profile_label(profile_label);
+                                if let Ok(mut initial) = peer.initial_tabs.lock() {
+                                    *initial = hello_tabs;
+                                }
+                                self.refresh_snapshot_for_peer(peer);
+                            }
+                        } else {
+                            let connected_seq = self.next_profile_seq.fetch_add(1, Ordering::Relaxed);
                             let new_peer = Arc::new(ExtensionPeer {
-                                browser_label: browser_label.clone(),
+                                profile_id: profile_id.clone(),
+                                profile_label: StdMutex::new(profile_label),
+                                connected_seq,
+                                browser_label,
                                 user_agent,
                                 outbound: out_tx.clone(),
                                 next_id: AtomicU64::new(1),
@@ -741,19 +1018,18 @@ impl BrowserExtensionBridge {
                                 tab_group_ids: StdMutex::new(HashMap::new()),
                                 shutdown: peer_cancel.clone(),
                             });
-                            let previous = self.peer.lock().await.replace(new_peer.clone());
-                            if let Some(prev) = previous {
+                            let previous = {
+                                let mut guard = self.peers.lock().await;
+                                guard.insert(profile_id.clone(), new_peer.clone())
+                            };
+                            if let Some(prev) = previous
+                                && !Arc::ptr_eq(&prev, &new_peer)
+                            {
                                 prev.shutdown.cancel();
                                 prev.clear_pending();
                             }
-                            if let Ok(mut info) = self.peer_info.lock() {
-                                *info = Some((browser_label, new_peer.user_agent.clone()));
-                            }
+                            self.refresh_snapshot_for_peer(&new_peer);
                             active_peer = Some(new_peer);
-                        } else if let Some(peer) = &active_peer
-                            && let Ok(mut initial) = peer.initial_tabs.lock()
-                        {
-                            *initial = hello_tabs;
                         }
                     } else if let Some(peer) = &active_peer {
                         peer.emit_event(event.to_owned(), params);
@@ -766,11 +1042,13 @@ impl BrowserExtensionBridge {
         let _ = writer_task.await;
         if let Some(peer) = active_peer {
             peer.clear_pending();
-            let mut current = self.peer.lock().await;
-            if current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &peer)) {
-                *current = None;
-                if let Ok(mut info) = self.peer_info.lock() {
-                    *info = None;
+            let mut guard = self.peers.lock().await;
+            if let Some(current) = guard.get(&peer.profile_id)
+                && Arc::ptr_eq(current, &peer)
+            {
+                guard.remove(&peer.profile_id);
+                if let Ok(mut snaps) = self.profile_snapshots.lock() {
+                    snaps.remove(&peer.profile_id);
                 }
             }
         }
@@ -852,8 +1130,8 @@ impl BrowserExtensionBridge {
 
         let Some((id, is_version)) = matched.filter(|(id, _)| {
             !id.is_empty()
-                && id != &"."
-                && id != &".."
+                && *id != "."
+                && *id != ".."
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -865,20 +1143,19 @@ impl BrowserExtensionBridge {
         };
 
         let ws_path = format!("/devtools/browser/{id}");
-        let token_exists = self
+        let pending_session = self
             .pending_ws_tokens
             .lock()
             .ok()
-            .is_some_and(|map| map.contains_key(&ws_path));
-        if !token_exists {
+            .and_then(|map| map.get(&ws_path).cloned());
+        let Some(pending) = pending_session else {
             let resp = write_json_response("404 Not Found", r#"{"error":"not_found"}"#);
             let _ = stream.write_all(&resp).await;
             let _ = stream.flush().await;
             return;
-        }
+        };
 
-        let peer_info = self.peer_info.lock().ok().and_then(|info| info.clone());
-        let Some((browser_label, user_agent)) = peer_info else {
+        let Ok(snap) = self.resolve_snapshot(Some(pending.profile_id.as_str())) else {
             let resp = write_json_response(
                 "503 Service Unavailable",
                 r#"{"error":"extension_not_connected"}"#,
@@ -888,14 +1165,15 @@ impl BrowserExtensionBridge {
             return;
         };
 
+        let ws_url = format!("ws://127.0.0.1:{}{}", self.ws_port, ws_path);
         let body = if is_version {
             json!({
-                "Browser": browser_label,
+                "Browser": snap.browser_label,
                 "Protocol-Version": "1.3",
-                "User-Agent": user_agent,
+                "User-Agent": snap.user_agent,
                 "V8-Version": "V8",
                 "WebKit-Version": "537.36",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}{}", self.ws_port, ws_path),
+                "webSocketDebuggerUrl": ws_url,
             })
             .to_string()
         } else {
@@ -929,20 +1207,21 @@ impl BrowserExtensionBridge {
             return;
         }
 
-        let selected_scope: Arc<StdMutex<Option<CdpSessionScope>>> = Arc::new(StdMutex::new(None));
-        let selected_for_cb = selected_scope.clone();
+        let selected_session: Arc<StdMutex<Option<PendingWsSession>>> =
+            Arc::new(StdMutex::new(None));
+        let selected_for_cb = selected_session.clone();
         let ws = accept_hdr_async(
             stream,
             |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
                 let path = req.uri().path();
-                let scope = self
+                let pending = self
                     .pending_ws_tokens
                     .lock()
                     .ok()
                     .and_then(|mut map| map.remove(path));
-                if let Some(scope) = scope {
+                if let Some(pending) = pending {
                     if let Ok(mut slot) = selected_for_cb.lock() {
-                        *slot = Some(scope);
+                        *slot = Some(pending);
                     }
                     Ok(res)
                 } else {
@@ -957,15 +1236,14 @@ impl BrowserExtensionBridge {
         let Ok(ws) = ws else {
             return;
         };
-        let Some(scope) = selected_scope.lock().ok().and_then(|mut s| s.take()) else {
+        let Some(pending) = selected_session.lock().ok().and_then(|mut s| s.take()) else {
             return;
         };
-
-        let Some(peer) = self.peer.lock().await.clone() else {
+        let Ok(peer) = self.resolve_peer(Some(pending.profile_id.as_str())).await else {
             return;
         };
         let idle_timeout = Duration::from_millis(self.indicator_idle_ms.load(Ordering::Relaxed));
-        run_cdp_relay_session(ws, peer, self.cancel.clone(), scope, idle_timeout).await;
+        run_cdp_relay_session(ws, peer, self.cancel.clone(), pending.scope, idle_timeout).await;
     }
 
     #[cfg(test)]

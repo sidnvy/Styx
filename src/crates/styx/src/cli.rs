@@ -505,6 +505,9 @@ enum HostBrowserExtensionCommand {
     CdpUrl {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Target Chrome profile ID or label when multiple profiles are connected.
+        #[arg(long)]
+        profile: Option<String>,
         /// Tab group title for the isolated Chrome Tab Group (default: Antigravity).
         #[arg(long)]
         group_title: Option<String>,
@@ -521,6 +524,9 @@ enum HostBrowserExtensionCommand {
     CdpProxy {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Target Chrome profile ID or label when multiple profiles are connected.
+        #[arg(long)]
+        profile: Option<String>,
         /// Tab group title for the isolated Chrome Tab Group (default: Antigravity).
         #[arg(long)]
         group_title: Option<String>,
@@ -2334,17 +2340,19 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
             command: HostCommand::BrowserExtension { command },
         } => {
             use styx_runtime::host::browser_extension::{
-                CdpSessionScope, install as ext_install, request_local_cdp_session,
-                status as ext_status, uninstall as ext_uninstall,
+                CdpSessionScope, install as ext_install, status_live as ext_status_live,
+                uninstall as ext_uninstall,
             };
             if let HostBrowserExtensionCommand::CdpUrl {
                 state_dir,
+                profile,
                 group_title,
                 group_color,
                 shared,
                 json,
             } = command
             {
+                use styx_runtime::host::browser_extension::request_local_cdp_session_for_profile;
                 let (scope, resolved_title) = if shared {
                     (Some(CdpSessionScope::SharedExisting), None)
                 } else {
@@ -2353,8 +2361,14 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
                         Some(group_title.unwrap_or_else(|| "Antigravity".to_owned())),
                     )
                 };
-                let Ok(session) =
-                    request_local_cdp_session(&state_dir, scope, resolved_title, group_color).await
+                let Ok(session) = request_local_cdp_session_for_profile(
+                    &state_dir,
+                    profile.as_deref(),
+                    scope,
+                    resolved_title,
+                    group_color,
+                )
+                .await
                 else {
                     return error("host_browser_extension_unavailable");
                 };
@@ -2369,6 +2383,7 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
             }
             if let HostBrowserExtensionCommand::CdpProxy {
                 state_dir,
+                profile,
                 group_title,
                 group_color,
                 shared,
@@ -2391,6 +2406,7 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
                     scope,
                     group_title: resolved_title,
                     group_color,
+                    profile,
                     bind_port: port,
                 })
                 .await
@@ -2465,7 +2481,7 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
                 | HostBrowserExtensionCommand::CdpProxy { .. } => unreachable!(),
             };
             let result = match op {
-                None => ext_status(&state_dir, None),
+                None => ext_status_live(&state_dir).await,
                 Some(true) => match std::env::current_exe() {
                     Ok(exe) => ext_install(&state_dir, &exe),
                     Err(_) => Err(styx_contracts::error::ErrorCategory::CapabilityUnsupported),
@@ -2484,11 +2500,28 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
                     return error("output_unavailable");
                 }
             } else if st.installed {
+                let conn_state = if st.connected {
+                    format!(
+                        "connected ({})",
+                        st.browser.as_deref().unwrap_or("unknown browser")
+                    )
+                } else {
+                    "not connected".to_owned()
+                };
                 println!(
-                    "Chrome Extension bridge: installed (ID: {}, path: {})",
+                    "Chrome Extension bridge: installed, {conn_state} (ID: {}, path: {})",
                     st.extension_id,
                     st.extension_path.as_deref().unwrap_or_default()
                 );
+                for prof in &st.profiles {
+                    println!(
+                        "  profile {}: label={}, browser={}, tabs={}",
+                        prof.profile_id,
+                        prof.profile_label.as_deref().unwrap_or("<none>"),
+                        prof.browser_label,
+                        prof.connected_tabs
+                    );
+                }
             } else {
                 println!(
                     "Chrome Extension bridge: not installed (extension ID: {})",

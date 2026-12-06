@@ -71,6 +71,102 @@ function createExtensionController(chromeApi, env = {}) {
   let creatingIsolatedCount = 0;
   const attachedTabs = new Set();
   const isolatedTabIds = new Set();
+  const PROFILE_ID_KEY = "styxProfileId";
+  const PROFILE_LABEL_KEY = "styxProfileLabel";
+  let profileId = null;
+  let profileLabel = null;
+  let profileLoaded = false;
+  let profileLoadPromise = null;
+
+  function generateProfileId() {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID().slice(0, 8);
+    }
+    return Math.random().toString(36).slice(2, 10);
+  }
+
+  function normalizeProfileLabel(raw) {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  function storageGetLocal(keys) {
+    const local = chromeApi.storage?.local;
+    if (!local || typeof local.get !== "function") {
+      return Promise.resolve({});
+    }
+    try {
+      const res = local.get(keys);
+      if (res && typeof res.then === "function") {
+        return res.catch(() => ({}));
+      }
+      return new Promise((resolve) => {
+        local.get(keys, (items) => {
+          resolve(items && typeof items === "object" ? items : {});
+        });
+      });
+    } catch {
+      return Promise.resolve({});
+    }
+  }
+
+  function storageSetLocal(items) {
+    const local = chromeApi.storage?.local;
+    if (!local || typeof local.set !== "function") {
+      return Promise.resolve();
+    }
+    try {
+      const res = local.set(items);
+      if (res && typeof res.then === "function") {
+        return res.catch(() => {});
+      }
+      return new Promise((resolve) => {
+        local.set(items, () => resolve());
+      });
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  async function ensureProfileLoaded() {
+    if (profileLoaded) {
+      return { profileId, profileLabel };
+    }
+    if (profileLoadPromise) {
+      return profileLoadPromise;
+    }
+    profileLoadPromise = (async () => {
+      const stored = await storageGetLocal([PROFILE_ID_KEY, PROFILE_LABEL_KEY]);
+      const existingId =
+        typeof stored?.[PROFILE_ID_KEY] === "string" && stored[PROFILE_ID_KEY].trim().length > 0
+          ? stored[PROFILE_ID_KEY].trim()
+          : null;
+      profileId = existingId || generateProfileId();
+      profileLabel = normalizeProfileLabel(stored?.[PROFILE_LABEL_KEY]);
+      if (!existingId) {
+        await storageSetLocal({ [PROFILE_ID_KEY]: profileId });
+      }
+      profileLoaded = true;
+      profileLoadPromise = null;
+      return { profileId, profileLabel };
+    })();
+    return profileLoadPromise;
+  }
+
+  async function setProfileLabel(rawLabel) {
+    await ensureProfileLoaded();
+    profileLabel = normalizeProfileLabel(rawLabel);
+    await storageSetLocal({ [PROFILE_LABEL_KEY]: profileLabel });
+    if (port && hostConnected) {
+      await sendHello();
+    }
+    return { profileId, profileLabel };
+  }
+
+  void ensureProfileLoaded();
 
   function postToBridge(message) {
     if (!port) {
@@ -155,11 +251,14 @@ function createExtensionController(chromeApi, env = {}) {
     if (!port || !hostConnected) {
       return;
     }
+    await ensureProfileLoaded();
     const tabs = await listAttachableTabs().catch(() => []);
     postToBridge({
       event: "extension.hello",
       params: {
         extensionId: chromeApi.runtime.id || "",
+        profileId,
+        profileLabel,
         userAgent,
         browser: parseBrowserVersion(userAgent),
         tabs,
@@ -486,6 +585,8 @@ function createExtensionController(chromeApi, env = {}) {
       attachedTabIds: Array.from(attachedTabs),
       isolatedTabCount: isolatedTabIds.size,
       extensionId: chromeApi.runtime.id || "",
+      profileId,
+      profileLabel,
       lastError,
     };
   }
@@ -542,7 +643,15 @@ function createExtensionController(chromeApi, env = {}) {
     chromeApi.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg?.type === "styx.popup.getStatus") {
         ensureConnected();
-        void listStyxIsolatedTabIds()
+        void ensureProfileLoaded()
+          .then(() => listStyxIsolatedTabIds())
+          .then((ids) => sendResponse({ ...getStatus(), isolatedTabCount: ids.length }))
+          .catch(() => sendResponse(getStatus()));
+        return true;
+      }
+      if (msg?.type === "styx.popup.setProfileLabel") {
+        void setProfileLabel(msg?.profileLabel)
+          .then(() => listStyxIsolatedTabIds().catch(() => []))
           .then((ids) => sendResponse({ ...getStatus(), isolatedTabCount: ids.length }))
           .catch(() => sendResponse(getStatus()));
         return true;

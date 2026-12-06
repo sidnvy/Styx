@@ -54,7 +54,28 @@ function createFakeChrome(tabsList) {
     onDisconnect: { addListener: cb => listeners.portDisconnect.push(cb) },
   };
 
+  const storageData = {};
   const chrome = {
+    storage: {
+      local: {
+        async get(keys) {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) {
+              if (k in storageData) out[k] = storageData[k];
+            }
+            return out;
+          }
+          if (typeof keys === "string") {
+            return keys in storageData ? { [keys]: storageData[keys] } : {};
+          }
+          return { ...storageData };
+        },
+        async set(items) {
+          Object.assign(storageData, items || {});
+        },
+      },
+    },
     runtime: {
       id: EXPECTED_EXTENSION_ID,
       lastError: null,
@@ -160,6 +181,7 @@ function createFakeChrome(tabsList) {
 
   return {
     chrome,
+    storageData,
     posted,
     attached,
     sentCommands,
@@ -184,7 +206,7 @@ test('manifest has deterministic extension ID, minimal permissions, and icons ex
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(computeExtensionIdFromKey(manifest.key), EXPECTED_EXTENSION_ID);
-  assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'tabGroups', 'downloads', 'nativeMessaging', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'tabGroups', 'downloads', 'nativeMessaging', 'alarms', 'storage']);
   for (const rel of ['icons/icon16.png', 'icons/icon48.png', 'icons/icon128.png', 'popup.html', 'popup.js', 'background.js']) {
     assert.ok(fs.existsSync(path.join(dir, rel)), `missing ${rel}`);
   }
@@ -552,4 +574,94 @@ test('detach and disconnect reset Page.setInterceptFileChooserDialog and downloa
   assert.ok(resetCmd, 'expected Page.setInterceptFileChooserDialog reset on disconnect');
   assert.deepEqual(JSON.parse(JSON.stringify(resetCmd.params)), { enabled: false });
   assert.equal(fake.attached.has(7), false);
+});
+
+test('profileId persists in storage and is reported in extension.hello and getStatus', async () => {
+  const code = fs.readFileSync(path.join(dir, 'background.js'), 'utf8');
+  const fake = createFakeChrome([]);
+  fake.storageData.styxProfileId = 'prof-work';
+  fake.storageData.styxProfileLabel = 'Work Profile';
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  const controller = sandbox.__styxExtensionTools.createExtensionController(fake.chrome, {
+    userAgent: sandbox.navigator.userAgent,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  controller.registerListeners();
+  controller.ensureConnected();
+  fake.emitPort({ type: 'bridge.status', hostConnected: true });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const hello = fake.posted.find(m => m.event === 'extension.hello');
+  assert.ok(hello, 'expected extension.hello');
+  assert.equal(hello.params.profileId, 'prof-work');
+  assert.equal(hello.params.profileLabel, 'Work Profile');
+
+  const status = controller.getStatus();
+  assert.equal(status.profileId, 'prof-work');
+  assert.equal(status.profileLabel, 'Work Profile');
+});
+
+test('styx.popup.setProfileLabel persists label and re-sends extension.hello when connected', async () => {
+  const code = fs.readFileSync(path.join(dir, 'background.js'), 'utf8');
+  const fake = createFakeChrome([]);
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+
+  const controller = sandbox.__styxExtensionTools.createExtensionController(fake.chrome, {
+    userAgent: sandbox.navigator.userAgent,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  controller.registerListeners();
+  controller.ensureConnected();
+  fake.emitPort({ type: 'bridge.status', hostConnected: true });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const initialHellos = fake.posted.filter(m => m.event === 'extension.hello').length;
+  assert.ok(initialHellos >= 1);
+
+  const msgListener = fake.listeners.runtimeMessage[0];
+  assert.equal(typeof msgListener, 'function');
+
+  const updatedStatus = await new Promise(resolve => {
+    msgListener(
+      { type: 'styx.popup.setProfileLabel', profileLabel: '  Research Profile  ' },
+      {},
+      resolve,
+    );
+  });
+
+  assert.equal(updatedStatus.profileLabel, 'Research Profile');
+  assert.ok(typeof updatedStatus.profileId === 'string' && updatedStatus.profileId.length > 0);
+  assert.equal(fake.storageData.styxProfileLabel, 'Research Profile');
+  assert.equal(fake.storageData.styxProfileId, updatedStatus.profileId);
+
+  const hellosAfterUpdate = fake.posted.filter(m => m.event === 'extension.hello');
+  assert.ok(hellosAfterUpdate.length > initialHellos, 'expected re-sent extension.hello');
+  const latestHello = hellosAfterUpdate[hellosAfterUpdate.length - 1];
+  assert.equal(latestHello.params.profileId, updatedStatus.profileId);
+  assert.equal(latestHello.params.profileLabel, 'Research Profile');
 });
