@@ -546,3 +546,159 @@ async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_
     host.close_exec_fixture_for_test().await;
     driver.await.unwrap();
 }
+
+#[tokio::test]
+async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_output() {
+    use crate::providers::codex::CodexStdio;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use styx_core::operations::OperationLedger;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (adapter, io) = CodexStdio::fixture_io();
+    let (host, authority) = HostCoordinator::new_owned(
+        adapter,
+        OperationLedger::new("exec-list-exited-test-host".try_into().unwrap()),
+        fixture_admission_facts(),
+    )
+    .unwrap();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let driver = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(io);
+        let mut lines = BufReader::new(reader).lines();
+        let mut process_id = String::new();
+        let mut done_tx = Some(done_tx);
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Some(line) = line.unwrap() else { break; };
+                    let q: Value = serde_json::from_str(&line).unwrap();
+                    let result = match q["method"].as_str().unwrap() {
+                        "process/start" => {
+                            process_id = q["params"]["processId"].as_str().unwrap().to_owned();
+                            json!({"processId": process_id})
+                        }
+                        "process/read" => {
+                            json!({
+                                "chunks": [],
+                                "nextSeq": 1,
+                                "exited": false,
+                                "exitCode": null,
+                                "closed": false,
+                                "failure": null
+                            })
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    writer
+                        .write_all(format!("{}\n", json!({"id": q["id"], "result": result})).as_bytes())
+                        .await
+                        .unwrap();
+                }
+                maybe_ev = event_rx.recv() => {
+                    if maybe_ev.is_none() {
+                        continue;
+                    }
+                    let encoded = STANDARD.encode("EXITED_UNREAD_OK\n");
+                    for note in [
+                        json!({"method":"process/output","params":{"processId":process_id,"seq":1,"stream":"stdout","chunk":encoded}}),
+                        json!({"method":"process/exited","params":{"processId":process_id,"seq":2,"exitCode":0}}),
+                        json!({"method":"process/closed","params":{"processId":process_id,"seq":3}}),
+                    ] {
+                        writer
+                            .write_all(format!("{note}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+    });
+
+    let spec = serde_json::value::to_raw_value(&json!({
+        "argv": ["echo", "EXITED_UNREAD_OK"],
+        "cwd_file_uri": "file:///tmp",
+        "environment": {},
+        "tty": false
+    }))
+    .unwrap();
+    let env = BTreeMap::new();
+    let engine = Engine {
+        port: operations::ExecPort {
+            coordinator: &host,
+            authority: &authority,
+            command_environment: &env,
+        },
+    };
+    let run = engine
+        .handle(ExecTaskCommand::Run {
+            spec,
+            max_output_tokens: 10_000,
+            yield_time_ms: 80,
+        })
+        .await;
+    assert!(!run.is_error, "run failed: {}", run.value);
+    let session_id = run.value["session_id"].as_u64().expect("pending session_id");
+
+    let initial = engine.handle(ExecTaskCommand::List).await;
+    let initial_task = initial.value["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["session_id"] == json!(session_id))
+        .unwrap()
+        .clone();
+    assert_eq!(initial_task["status"], json!("pending"));
+    assert_eq!(initial_task["exit_code"], Value::Null);
+
+    // Emit native output/exited/closed notifications without any write_stdin call.
+    event_tx.send(()).await.unwrap();
+    done_rx.await.unwrap();
+
+    let mut settled = None;
+    for _ in 0..40 {
+        let listed = engine.handle(ExecTaskCommand::List).await;
+        let task = listed.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["session_id"] == json!(session_id))
+            .unwrap()
+            .clone();
+        if task["status"] == json!("completed") {
+            settled = Some(task);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let settled = settled.expect("exited unread task should report completed in list_execution_tasks");
+    assert_eq!(settled["exit_code"], json!(0));
+
+    // A later write_stdin still reads the buffered output cleanly.
+    let write = engine
+        .handle(ExecTaskCommand::Poll {
+            session_id,
+            chars: String::new(),
+            max_output_tokens: 10_000,
+            yield_time_ms: 500,
+        })
+        .await;
+    assert!(!write.is_error, "poll failed: {}", write.value);
+    assert_eq!(write.value["exit_code"], json!(0));
+    assert!(
+        write.value["output"]
+            .as_str()
+            .unwrap()
+            .contains("EXITED_UNREAD_OK")
+    );
+
+    drop(event_tx);
+    let _ = engine;
+    drop(authority);
+    host.close_exec_fixture_for_test().await;
+    driver.await.unwrap();
+}

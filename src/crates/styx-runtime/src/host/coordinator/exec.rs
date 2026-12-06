@@ -434,6 +434,13 @@ impl HostCoordinator {
             .map_err(CoordinatorError::OutputDeliveryDenied)?;
         Ok(output)
     }
+    /// Passive read-only lookup of a native process exit observed asynchronously.
+    pub(crate) fn observed_exec_exit(&self, owner: &OwnerLease, id: &OperationId) -> Option<i32> {
+        self.inner
+            .exec_adapter()
+            .ok()?
+            .observed_exit_code(owner, id)
+    }
 }
 async fn run_action(adapter: &CodexStdio, permit: DispatchPermit) -> ActionReceipt {
     let refused = |error| ActionReceipt {

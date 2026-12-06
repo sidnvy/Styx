@@ -332,14 +332,20 @@ impl Engine<'_> {
                 tasks.push(json!({"session_id":id,"status":"busy"}));
                 continue;
             };
-            let status = if r.completed.is_some() {
-                "completed"
+            let (status, exit_code) = if let Some(completed) = r.completed.as_ref() {
+                ("completed", completed.get("exit_code").cloned())
             } else if r.start_unknown || r.input_unknown || r.cursor_unknown || r.stop_unknown {
-                "unknown"
+                ("unknown", None)
+            } else if let Some(code) = r.target.as_ref().and_then(|target| {
+                self.port
+                    .coordinator
+                    .observed_exec_exit(&r.binding.lease, &target.operation_id)
+            }) {
+                ("completed", Some(json!(code)))
             } else {
-                "pending"
+                ("pending", None)
             };
-            tasks.push(json!({"session_id":id,"status":status,"exit_code":r.completed.as_ref().and_then(|v|v.get("exit_code"))}));
+            tasks.push(json!({"session_id":id,"status":status,"exit_code":exit_code}));
         }
         success(json!({"tasks":tasks}))
     }
