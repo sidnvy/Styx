@@ -243,11 +243,26 @@ fn target_native_paths_shells_and_environment_do_not_use_gateway_defaults() {
         d.spec(&ExecArgs::parse(args(json!({"cmd":"printf","shell":"/bin/other"}))).unwrap())
             .is_err()
     );
-    // Workdir tilde expansion via HOME (missing HOME returns invalid_workdir)
+    // Workdir tilde expansion: missing HOME + non-home cwd returns invalid_workdir
+    d.cwd_file_uri = "file:///tmp/sandbox".into();
     assert_eq!(
         d.spec(&ExecArgs::parse(args(json!({"cmd":"printf","workdir":"~"}))).unwrap())
             .err(),
         Some("invalid_workdir")
+    );
+    // Missing HOME in env infers standard /home/<user> prefix from cwd_file_uri
+    d.cwd_file_uri = "file:///home/sid/Styx".into();
+    let inferred_sub = d
+        .spec(
+            &ExecArgs::parse(args(
+                json!({"cmd":"printf","workdir":"~/Developer/contact-vpn"}),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        inferred_sub.cwd_file_uri,
+        "file:///home/sid/Developer/contact-vpn"
     );
     d.environment.insert("HOME".into(), "/home/sid".into());
     let home_spec = d

@@ -341,6 +341,7 @@ async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_
 
     let payload_20kb = format!("HEAD20\n{}TAIL20\n", "a".repeat(20_000));
     let payload_80kb = format!("BEGIN_MARKER\n{}END_MARKER\n", "Z".repeat(80_000));
+    let payload_70kb_running = format!("RUN_BEGIN\n{}RUN_END\n", "M".repeat(70_000));
 
     let driver = tokio::spawn(async move {
         let (reader, mut writer) = tokio::io::split(io);
@@ -391,6 +392,37 @@ async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_
                                 })
                             }
                         }
+                        // Scenario 3: Matches real Codex read.rs behavior — exited:false while buffered, exited:true only on final EOF slice
+                        3 => {
+                            let bytes = payload_70kb_running.as_bytes();
+                            let start = offset_ref.load(Ordering::Acquire);
+                            if start >= bytes.len() {
+                                let seq = seq_ref.load(Ordering::Acquire);
+                                json!({
+                                    "chunks": [],
+                                    "nextSeq": seq,
+                                    "exited": true,
+                                    "exitCode": 0,
+                                    "closed": true,
+                                    "failure": null
+                                })
+                            } else {
+                                let end = (start + max_b).min(bytes.len());
+                                offset_ref.store(end, Ordering::Release);
+                                let seq = seq_ref.fetch_add(1, Ordering::AcqRel);
+                                let encoded = STANDARD.encode(&bytes[start..end]);
+                                let drained = end >= bytes.len();
+                                json!({
+                                    "chunks": [{"seq": seq, "stream": "stdout", "chunk": encoded}],
+                                    "nextSeq": seq + 1,
+                                    "exited": drained,
+                                    "exitCode": if drained { json!(0) } else { Value::Null },
+                                    "closed": drained,
+                                    "failure": null
+                                })
+                            }
+                        }
+                        // Scenario 4: Genuinely still-running process exceeding 4 KB respects yield_time_ms deadline and returns session_id pending
                         _ => {
                             let seq = seq_ref.fetch_add(1, Ordering::AcqRel);
                             let chunk_str = "R".repeat(max_b.min(4_000));
@@ -468,7 +500,26 @@ async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_
     assert!(out2.contains("truncated"));
     assert!(out2.ends_with("END_MARKER\n"));
 
-    // Verify neither exited task shows as "pending" in list_execution_tasks
+    // 3. Running->Exited 70 KB output with default 10,000 tokens (40 KB) still drains before yield_time_ms
+    let r3 = engine
+        .handle(ExecTaskCommand::Run {
+            spec: make_spec(),
+            max_output_tokens: 10_000,
+            yield_time_ms: 5_000,
+        })
+        .await;
+    assert!(!r3.is_error, "r3 failed: {}", r3.value);
+    assert_eq!(r3.value["exit_code"], json!(0));
+    assert!(
+        r3.value.get("session_id").is_none(),
+        "running-before-EOF command finishing within yield_time_ms must not leave pending session"
+    );
+    let out3 = r3.value["output"].as_str().unwrap();
+    assert!(out3.starts_with("RUN_BEGIN\n"));
+    assert!(out3.contains("truncated"));
+    assert!(out3.ends_with("RUN_END\n"));
+
+    // Verify none of the exited tasks show as "pending" in list_execution_tasks
     let listed = engine.handle(ExecTaskCommand::List).await;
     assert!(
         !listed.value["tasks"]
@@ -478,17 +529,17 @@ async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_
             .any(|t| t["status"] == json!("pending"))
     );
 
-    // 3. Still-running process hitting max_output_tokens preserves pending session_id
-    let r3 = engine
+    // 4. Genuinely still-running process hitting max_output_tokens preserves pending session_id at deadline
+    let r4 = engine
         .handle(ExecTaskCommand::Run {
             spec: make_spec(),
             max_output_tokens: 1_000,
-            yield_time_ms: 5_000,
+            yield_time_ms: 150,
         })
         .await;
-    assert!(!r3.is_error);
-    assert!(r3.value.get("exit_code").is_none());
-    assert!(r3.value.get("session_id").is_some());
+    assert!(!r4.is_error);
+    assert!(r4.value.get("exit_code").is_none());
+    assert!(r4.value.get("session_id").is_some());
 
     let _ = engine;
     drop(authority);
