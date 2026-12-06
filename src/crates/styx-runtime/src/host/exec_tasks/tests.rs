@@ -315,3 +315,183 @@ async fn completed_tasks_are_pruned_beyond_fifty_while_pending_tasks_remain() {
     drop(authority);
     host.close_exec_fixture_for_test().await;
 }
+
+#[tokio::test]
+async fn token_budget_handles_20kb_cleanly_and_exited_large_output_returns_head_tail_without_pending()
+ {
+    use crate::providers::codex::CodexStdio;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use styx_core::operations::OperationLedger;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (adapter, io) = CodexStdio::fixture_io();
+    let (host, authority) = HostCoordinator::new_owned(
+        adapter,
+        OperationLedger::new("exec-drain-test-host".try_into().unwrap()),
+        fixture_admission_facts(),
+    )
+    .unwrap();
+    let scenario = Arc::new(AtomicUsize::new(0));
+    let scenario_ref = scenario.clone();
+    let offset_pos = Arc::new(AtomicUsize::new(0));
+    let offset_ref = offset_pos.clone();
+    let seq_num = Arc::new(AtomicUsize::new(1));
+    let seq_ref = seq_num.clone();
+
+    let payload_20kb = format!("HEAD20\n{}TAIL20\n", "a".repeat(20_000));
+    let payload_80kb = format!("BEGIN_MARKER\n{}END_MARKER\n", "Z".repeat(80_000));
+
+    let driver = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(io);
+        let mut lines = BufReader::new(reader).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let q: Value = serde_json::from_str(&line).unwrap();
+            let result = match q["method"].as_str().unwrap() {
+                "process/start" => {
+                    offset_ref.store(0, Ordering::Release);
+                    seq_ref.store(1, Ordering::Release);
+                    scenario_ref.fetch_add(1, Ordering::AcqRel);
+                    json!({"processId": q["params"]["processId"]})
+                }
+                "process/read" => {
+                    let cur_scenario = scenario_ref.load(Ordering::Acquire);
+                    let max_b = q["params"]["maxBytes"].as_u64().unwrap_or(16_384) as usize;
+                    match cur_scenario {
+                        1 | 2 => {
+                            let bytes = if cur_scenario == 1 {
+                                payload_20kb.as_bytes()
+                            } else {
+                                payload_80kb.as_bytes()
+                            };
+                            let start = offset_ref.load(Ordering::Acquire);
+                            if start >= bytes.len() {
+                                let seq = seq_ref.load(Ordering::Acquire);
+                                json!({
+                                    "chunks": [],
+                                    "nextSeq": seq,
+                                    "exited": true,
+                                    "exitCode": 0,
+                                    "closed": true,
+                                    "failure": null
+                                })
+                            } else {
+                                let end = (start + max_b).min(bytes.len());
+                                offset_ref.store(end, Ordering::Release);
+                                let seq = seq_ref.fetch_add(1, Ordering::AcqRel);
+                                let encoded = STANDARD.encode(&bytes[start..end]);
+                                let drained = end >= bytes.len();
+                                json!({
+                                    "chunks": [{"seq": seq, "stream": "stdout", "chunk": encoded}],
+                                    "nextSeq": seq + 1,
+                                    "exited": true,
+                                    "exitCode": 0,
+                                    "closed": drained,
+                                    "failure": null
+                                })
+                            }
+                        }
+                        _ => {
+                            let seq = seq_ref.fetch_add(1, Ordering::AcqRel);
+                            let chunk_str = "R".repeat(max_b.min(4_000));
+                            json!({
+                                "chunks": [{"seq": seq, "stream": "stdout", "chunk": STANDARD.encode(chunk_str.as_bytes())}],
+                                "nextSeq": seq + 1,
+                                "exited": false,
+                                "exitCode": Value::Null,
+                                "closed": false,
+                                "failure": null
+                            })
+                        }
+                    }
+                }
+                other => panic!("unexpected native method {other}"),
+            };
+            writer
+                .write_all(format!("{}\n", json!({"id": q["id"], "result": result})).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let env = BTreeMap::new();
+    let engine = Engine {
+        port: operations::ExecPort {
+            coordinator: &host,
+            authority: &authority,
+            command_environment: &env,
+        },
+    };
+    let make_spec = || {
+        serde_json::value::to_raw_value(&json!({
+            "argv": ["/bin/sh", "-c", "test"],
+            "cwd_file_uri": "file:///owned",
+            "environment": {},
+            "tty": false
+        }))
+        .unwrap()
+    };
+
+    // 1. Default 10,000 tokens (~40 KB) handles 20 KB output cleanly without pagination
+    let r1 = engine
+        .handle(ExecTaskCommand::Run {
+            spec: make_spec(),
+            max_output_tokens: 10_000,
+            yield_time_ms: 5_000,
+        })
+        .await;
+    assert!(!r1.is_error, "r1 failed: {}", r1.value);
+    assert_eq!(r1.value["exit_code"], json!(0));
+    assert!(r1.value.get("session_id").is_none());
+    let out1 = r1.value["output"].as_str().unwrap();
+    assert!(out1.starts_with("HEAD20\n"));
+    assert!(out1.ends_with("TAIL20\n"));
+
+    // 2. Exited 80 KB output with max_output_tokens=1000 (4 KB) drains & returns head+tail + exit_code
+    let r2 = engine
+        .handle(ExecTaskCommand::Run {
+            spec: make_spec(),
+            max_output_tokens: 1_000,
+            yield_time_ms: 5_000,
+        })
+        .await;
+    assert!(!r2.is_error, "r2 failed: {}", r2.value);
+    assert_eq!(r2.value["exit_code"], json!(0));
+    assert!(
+        r2.value.get("session_id").is_none(),
+        "must not trap exited command in pending"
+    );
+    assert!(r2.value["original_token_count"].as_u64().unwrap() >= 19_000);
+    let out2 = r2.value["output"].as_str().unwrap();
+    assert!(out2.len() <= 4_000);
+    assert!(out2.starts_with("BEGIN_MARKER\n"));
+    assert!(out2.contains("truncated"));
+    assert!(out2.ends_with("END_MARKER\n"));
+
+    // Verify neither exited task shows as "pending" in list_execution_tasks
+    let listed = engine.handle(ExecTaskCommand::List).await;
+    assert!(
+        !listed.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["status"] == json!("pending"))
+    );
+
+    // 3. Still-running process hitting max_output_tokens preserves pending session_id
+    let r3 = engine
+        .handle(ExecTaskCommand::Run {
+            spec: make_spec(),
+            max_output_tokens: 1_000,
+            yield_time_ms: 5_000,
+        })
+        .await;
+    assert!(!r3.is_error);
+    assert!(r3.value.get("exit_code").is_none());
+    assert!(r3.value.get("session_id").is_some());
+
+    let _ = engine;
+    drop(authority);
+    host.close_exec_fixture_for_test().await;
+    driver.await.unwrap();
+}

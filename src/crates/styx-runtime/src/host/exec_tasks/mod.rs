@@ -17,6 +17,59 @@ use tokio::sync::Mutex as AsyncMutex;
 const SPEC_LIMIT: usize = 128 * 1024;
 const MAX_YIELD_TIME_MS: u32 = 60_000;
 const MAX_RETAINED_COMPLETED_TASKS: usize = 50;
+const BYTES_PER_OUTPUT_TOKEN: usize = 4;
+const MAX_OUTPUT_BYTES_CAP: usize = 64 * 1024;
+const MAX_EXITED_DRAIN_BYTES: usize = 2 * 1024 * 1024;
+
+fn token_budget_to_bytes(max_output_tokens: usize) -> usize {
+    max_output_tokens
+        .saturating_mul(BYTES_PER_OUTPUT_TOKEN)
+        .clamp(1, MAX_OUTPUT_BYTES_CAP)
+}
+
+fn floor_char_boundary_idx(s: &str, max: usize) -> usize {
+    let mut i = max.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn tail_utf8_slice(bytes: &[u8], max_bytes: usize) -> &str {
+    let mut start = bytes.len().saturating_sub(max_bytes);
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    while start < bytes.len() {
+        if let Ok(s) = std::str::from_utf8(&bytes[start..]) {
+            return s;
+        }
+        start += 1;
+    }
+    ""
+}
+
+fn format_head_tail(head: &str, tail: &str, total_bytes: usize, max_bytes: usize) -> String {
+    if max_bytes < 160 {
+        let end = floor_char_boundary_idx(head, max_bytes);
+        return head[..end].to_owned();
+    }
+    let marker_reserve = 96.min(max_bytes / 2);
+    let content_budget = max_bytes.saturating_sub(marker_reserve);
+    let head_budget = (content_budget * 35) / 100;
+    let tail_budget = content_budget.saturating_sub(head_budget);
+    let head_end = floor_char_boundary_idx(head, head_budget);
+    let head_slice = &head[..head_end];
+    let tail_slice = tail_utf8_slice(tail.as_bytes(), tail_budget);
+    let kept = head_slice.len().saturating_add(tail_slice.len());
+    let omitted = total_bytes.saturating_sub(kept);
+    if omitted == 0 {
+        return head_slice.to_owned();
+    }
+    format!(
+        "{head_slice}\n...[truncated {omitted} bytes of {total_bytes} total output]...\n{tail_slice}"
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -392,7 +445,14 @@ impl Engine<'_> {
                 return failure("outcome_unknown", Some(id), true);
             }
         }
-        self.read(id, &mut r, 10_000, 100, Instant::now()).await
+        self.read(
+            id,
+            &mut r,
+            token_budget_to_bytes(10_000),
+            100,
+            Instant::now(),
+        )
+        .await
     }
     async fn execute(
         &self,
@@ -496,8 +556,14 @@ impl Engine<'_> {
             }
             _ => return failure("outcome_unknown", Some(id), true),
         }
-        self.read(id, &mut r, max_output_tokens, yield_time_ms, began)
-            .await
+        self.read(
+            id,
+            &mut r,
+            token_budget_to_bytes(max_output_tokens),
+            yield_time_ms,
+            began,
+        )
+        .await
     }
     async fn write(&self, args: PollArgs) -> ExecTaskResult {
         let began = Instant::now();
@@ -674,7 +740,7 @@ impl Engine<'_> {
         self.read(
             args.session_id,
             &mut r,
-            args.max_output_tokens.unwrap_or(10_000),
+            token_budget_to_bytes(args.max_output_tokens.unwrap_or(10_000)),
             args.yield_time_ms
                 .unwrap_or(if chars.is_empty() { 10_000 } else { 250 }),
             began,
@@ -846,6 +912,17 @@ impl Engine<'_> {
                 return success(result);
             }
             let now = Instant::now();
+            if accumulated.len() >= max_bytes
+                && liveness == ExecutionLiveness::Exited
+                && drain != OutputDrain::Drained
+                && !r.start_unknown
+                && !r.input_unknown
+                && !r.stop_unknown
+            {
+                return self
+                    .drain_exited_head_tail(id, r, &target, &accumulated, max_bytes, began)
+                    .await;
+            }
             if now >= deadline || accumulated.len() >= max_bytes {
                 return success(json!({
                     "wall_time_seconds": began.elapsed().as_secs_f64(),
@@ -863,6 +940,172 @@ impl Engine<'_> {
                 .await;
             }
         }
+    }
+    async fn drain_exited_head_tail(
+        &self,
+        id: u64,
+        r: &mut Resource,
+        target: &ResourceTarget,
+        initial_output: &str,
+        max_bytes: usize,
+        began: Instant,
+    ) -> ExecTaskResult {
+        let marker_reserve = if max_bytes < 160 {
+            0
+        } else {
+            96.min(max_bytes / 2)
+        };
+        let content_budget = max_bytes.saturating_sub(marker_reserve);
+        let head_budget = if max_bytes < 160 {
+            content_budget
+        } else {
+            (content_budget * 35) / 100
+        };
+        let tail_budget = content_budget.saturating_sub(head_budget);
+        let head_end = floor_char_boundary_idx(initial_output, head_budget);
+        let head = initial_output[..head_end].to_owned();
+        let tail_retain = tail_budget.saturating_add(128);
+        let mut tail_buf: VecDeque<u8> = VecDeque::with_capacity(tail_retain);
+        let remainder = &initial_output.as_bytes()[head_end..];
+        let skip = remainder.len().saturating_sub(tail_retain);
+        tail_buf.extend(&remainder[skip..]);
+        let mut total_bytes = initial_output.len();
+
+        while total_bytes < MAX_EXITED_DRAIN_BYTES {
+            r.cursor_unknown = true;
+            let reply = self
+                .exchange(
+                    &r.binding,
+                    Call::Read {
+                        owner: r.binding.owner_ref(),
+                        target: target.clone(),
+                        grant_revision: r.binding.grant_revision(),
+                        timeout_ms: 5_000,
+                        max_bytes: 16_384,
+                        wait_ms: 0,
+                    },
+                )
+                .await;
+            let (chunks, liveness, drain, exit) = match reply {
+                Ok(Reply::Read {
+                    chunks,
+                    liveness,
+                    output_drain,
+                    exit_code,
+                    ..
+                }) => (chunks, liveness, output_drain, exit_code),
+                Ok(Reply::Error {
+                    category,
+                    certainty,
+                    cursor_may_be_consumed,
+                }) => {
+                    let mut res = HostFailure {
+                        category,
+                        certainty,
+                        cursor_may_be_consumed,
+                    }
+                    .read_result(&mut r.cursor_unknown, id);
+                    if !head.is_empty() {
+                        res.value["output"] = json!(head);
+                    }
+                    return res;
+                }
+                _ => {
+                    let mut res = failure("read_cursor_unknown", Some(id), true);
+                    if !head.is_empty() {
+                        res.value["output"] = json!(head);
+                    }
+                    return res;
+                }
+            };
+            let slice_output: String = chunks.into_iter().map(|c| c.text).collect();
+            if slice_output.len() > 16_384 * 4 + 4 {
+                let mut res = failure("read_cursor_unknown", Some(id), true);
+                if !head.is_empty() {
+                    res.value["output"] = json!(head);
+                }
+                return res;
+            }
+            r.cursor_unknown = false;
+            total_bytes = total_bytes.saturating_add(slice_output.len());
+            if tail_retain > 0 && !slice_output.is_empty() {
+                let slice_bytes = slice_output.as_bytes();
+                if slice_bytes.len() >= tail_retain {
+                    tail_buf.clear();
+                    tail_buf.extend(&slice_bytes[slice_bytes.len() - tail_retain..]);
+                } else {
+                    tail_buf.extend(slice_bytes);
+                    while tail_buf.len() > tail_retain {
+                        tail_buf.pop_front();
+                    }
+                }
+            }
+            if r.start_unknown
+                || r.input_unknown
+                || r.stop_unknown
+                || liveness == ExecutionLiveness::Unknown
+                || (drain == OutputDrain::Drained && liveness != ExecutionLiveness::Exited)
+            {
+                let tail_cont = tail_buf.make_contiguous();
+                let formatted = format_head_tail(
+                    &head,
+                    tail_utf8_slice(tail_cont, tail_budget),
+                    total_bytes,
+                    max_bytes,
+                );
+                let mut result = json!({
+                    "error": "outcome_unknown",
+                    "uncertain": true,
+                    "session_id": id,
+                    "output": formatted,
+                });
+                if let Some(code) = exit {
+                    result["observed_exit_code"] = json!(code);
+                }
+                return error(result);
+            }
+            if liveness == ExecutionLiveness::Exited && drain == OutputDrain::Drained {
+                let tail_cont = tail_buf.make_contiguous();
+                let formatted = format_head_tail(
+                    &head,
+                    tail_utf8_slice(tail_cont, tail_budget),
+                    total_bytes,
+                    max_bytes,
+                );
+                let Some(code) = exit else {
+                    let mut res = failure("outcome_unknown", Some(id), true);
+                    if !formatted.is_empty() {
+                        res.value["output"] = json!(formatted);
+                    }
+                    return res;
+                };
+                let result = json!({
+                    "wall_time_seconds": began.elapsed().as_secs_f64(),
+                    "output": formatted,
+                    "exit_code": code,
+                    "original_token_count": total_bytes.div_ceil(BYTES_PER_OUTPUT_TOKEN),
+                });
+                let newly_completed = r.completed.is_none();
+                r.completed = Some(result.clone());
+                if newly_completed {
+                    self.record_completed(id);
+                }
+                return success(result);
+            }
+        }
+
+        let tail_cont = tail_buf.make_contiguous();
+        let formatted = format_head_tail(
+            &head,
+            tail_utf8_slice(tail_cont, tail_budget),
+            total_bytes,
+            max_bytes,
+        );
+        success(json!({
+            "wall_time_seconds": began.elapsed().as_secs_f64(),
+            "output": formatted,
+            "session_id": id,
+        }))
     }
 }
 

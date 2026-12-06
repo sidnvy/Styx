@@ -89,12 +89,27 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         .is_ok()
     );
     assert!(ExecArgs::parse(args(json!({"cmd":"printf x","yield_time_ms":60000}))).is_ok());
+    let parsed_nulls = ExecArgs::parse(args(json!({
+        "cmd": "printf x",
+        "login": null,
+        "workdir": null,
+        "shell": null,
+        "tty": null,
+        "yield_time_ms": null,
+        "max_output_tokens": null,
+        "environment_id": null
+    })))
+    .expect("optional nulls should deserialize as None");
+    assert!(parsed_nulls.login.is_none());
+    assert!(parsed_nulls.workdir.is_none());
+    assert!(parsed_nulls.yield_time_ms.is_none());
     for v in [
-        json!({"cmd":"x","login":null}),
+        json!({"cmd":null}),
         json!({"cmd":"x","tty":0}),
         json!({"cmd":"x","yield_time_ms":0.5}),
         json!({"cmd":"x","yield_time_ms":60001}),
         json!({"cmd":"x","max_output_tokens":0}),
+        json!({"cmd":"x","owner":null}),
         json!({"cmd":"x","owner":"other"}),
         json!({"cmd":"x\u{0000}"}),
         json!({"cmd":""}),
@@ -107,6 +122,15 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         ))
         .is_ok()
     );
+    let parsed_write_nulls = WriteArgs::parse(args(json!({
+        "session_id": 1,
+        "chars": null,
+        "yield_time_ms": null,
+        "max_output_tokens": null,
+        "environment_id": null
+    })))
+    .expect("optional nulls in WriteArgs should deserialize as None");
+    assert!(parsed_write_nulls.chars.is_none());
     assert!(
         WriteArgs::parse(args(
             json!({"session_id":1.0,"chars":"","yield_time_ms":60001})
@@ -125,8 +149,8 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
     assert_eq!(exec_budget, Some(std::time::Duration::from_secs(75)));
     for v in [
         json!({"session_id":0}),
+        json!({"session_id":null}),
         json!({"session_id":1_u64<<48}),
-        json!({"session_id":1,"chars":null}),
         json!({"session_id":1,"chars":false}),
         json!({"session_id":1,"expected_generation":"clientclaim"}),
     ] {
@@ -218,6 +242,29 @@ fn target_native_paths_shells_and_environment_do_not_use_gateway_defaults() {
     assert!(
         d.spec(&ExecArgs::parse(args(json!({"cmd":"printf","shell":"/bin/other"}))).unwrap())
             .is_err()
+    );
+    // Workdir tilde expansion via HOME (missing HOME returns invalid_workdir)
+    assert_eq!(
+        d.spec(&ExecArgs::parse(args(json!({"cmd":"printf","workdir":"~"}))).unwrap())
+            .err(),
+        Some("invalid_workdir")
+    );
+    d.environment.insert("HOME".into(), "/home/sid".into());
+    let home_spec = d
+        .spec(&ExecArgs::parse(args(json!({"cmd":"printf","workdir":"~"}))).unwrap())
+        .unwrap();
+    assert_eq!(home_spec.cwd_file_uri, "file:///home/sid");
+    let sub_spec = d
+        .spec(
+            &ExecArgs::parse(args(
+                json!({"cmd":"printf","workdir":"~/Developer/contact-vpn"}),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        sub_spec.cwd_file_uri,
+        "file:///home/sid/Developer/contact-vpn"
     );
 }
 

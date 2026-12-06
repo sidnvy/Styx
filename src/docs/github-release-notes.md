@@ -8,6 +8,16 @@ computer.
 
 ## Changes
 
+Styx `0.8.18` adapts Styx MCP (`exec_command`, `write_stdin`) for long autonomous Task / Work loops in Gemini Web and ChatGPT, building on `0.8.17` and `0.8.16`:
+
+- **Autonomous large-output completion without zombie `pending` pagination (`exec_tasks`)**:
+  - Mapped `max_output_tokens` properly at `4 bytes/token` up to `64 KiB` (`10000` default = `40 KiB`), eliminating unnecessary multi-turn polling on typical `go test` / `cargo` outputs.
+  - When a command has already exited (`ExecutionLiveness::Exited`) with output exceeding the budget (bounded up to `2 MiB` drain), Host drains the remaining stream and returns UTF-8-safe head+tail truncated output (`35%` head / `65%` tail) with `exit_code`, `original_token_count`, and no `pending` `session_id`.
+- **LLM-ergonomic Gateway argument & `workdir` parsing (`Gateway` / `PUBLIC-MCP-V1.json`)**:
+  - Tolerates explicit JSON `null` on optional `exec_command` / `write_stdin` fields (treated identically to omitted fields), while continuing to reject `null` on required arguments (`cmd`, `session_id`) and unknown keys.
+  - Added `~` / `~/...` home expansion in `workdir` using Host `HOME` / `USERPROFILE`, and surfaces `"invalid_workdir"` explicitly on bad directories.
+- **Previous `0.8.17` baseline**:
+
 Styx `0.8.17` enables concurrent multi-profile Chrome Extension bridge connections on a single Host (`profileId`, custom `profileLabel`, and `--profile` routing), building on `0.8.16`, `0.8.15`, and `0.8.14`:
 
 - **Chrome Extension `0.2.4` multi-profile identity & popup UI**:
