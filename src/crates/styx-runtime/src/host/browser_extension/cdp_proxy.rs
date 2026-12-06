@@ -19,6 +19,7 @@ pub struct LocalCdpProxyConfig {
     pub scope: Option<CdpSessionScope>,
     pub group_title: Option<String>,
     pub group_color: Option<String>,
+    pub profile: Option<String>,
     pub bind_port: u16,
 }
 
@@ -142,8 +143,9 @@ async fn handle_http_client(mut stream: TcpStream, config: Arc<LocalCdpProxyConf
                 })
             }
         };
-        match super::request_local_cdp_session(
+        match super::request_local_cdp_session_for_profile(
             &config.state_dir,
+            config.profile.as_deref(),
             resolved_scope,
             config.group_title.clone(),
             config.group_color.clone(),

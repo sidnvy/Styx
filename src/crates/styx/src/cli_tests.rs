@@ -894,6 +894,53 @@ async fn cli_host_browser_extension_status_runs() {
             OsString::from("chrome-devtools-mcp@latest")
         ]
     );
+
+    let ext_profile_cli = Cli::try_parse_from([
+        "styx",
+        "host",
+        "browser-extension",
+        "cdp-proxy",
+        "--state-dir",
+        &state_arg,
+        "--profile",
+        "Work Profile",
+        "--port",
+        "0",
+    ])
+    .unwrap();
+    let Command::Host {
+        command:
+            HostCommand::BrowserExtension {
+                command: HostBrowserExtensionCommand::CdpProxy { profile, port, .. },
+            },
+    } = ext_profile_cli.command
+    else {
+        panic!("expected browser-extension cdp-proxy with profile")
+    };
+    assert_eq!(profile.as_deref(), Some("Work Profile"));
+    assert_eq!(port, 0);
+
+    let ext_url_profile_cli = Cli::try_parse_from([
+        "styx",
+        "host",
+        "browser-extension",
+        "cdp-url",
+        "--state-dir",
+        &state_arg,
+        "--profile",
+        "prof-123",
+    ])
+    .unwrap();
+    let Command::Host {
+        command:
+            HostCommand::BrowserExtension {
+                command: HostBrowserExtensionCommand::CdpUrl { profile, .. },
+            },
+    } = ext_url_profile_cli.command
+    else {
+        panic!("expected browser-extension cdp-url with profile")
+    };
+    assert_eq!(profile.as_deref(), Some("prof-123"));
 }
 
 #[cfg(unix)]

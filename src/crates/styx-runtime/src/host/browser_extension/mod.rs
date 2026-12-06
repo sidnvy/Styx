@@ -8,7 +8,8 @@ mod tests;
 
 pub use cdp_proxy::{LocalCdpProxy, LocalCdpProxyConfig};
 pub use cdp_relay::{
-    BrowserExtensionBridge, CdpSessionScope, TabGroupCloseOutcome, TabGroupParkOutcome,
+    BrowserExtensionBridge, BrowserExtensionProfileStatus, CdpSessionScope, TabGroupCloseOutcome,
+    TabGroupParkOutcome,
 };
 
 use crate::store::PrivateRoot;
@@ -83,6 +84,8 @@ pub struct BrowserExtensionStatus {
     pub extension_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<BrowserExtensionProfileStatus>,
 }
 
 pub fn extension_dir(state_dir: &Path) -> PathBuf {
@@ -469,12 +472,16 @@ pub(crate) fn status_with_manifest_dirs(
     let installed = assets_ok && host_ok;
     let connected = bridge.is_some_and(BrowserExtensionBridge::is_connected);
     let browser = bridge.and_then(BrowserExtensionBridge::browser_label);
+    let profiles = bridge
+        .map(BrowserExtensionBridge::profiles)
+        .unwrap_or_default();
     Ok(BrowserExtensionStatus {
         installed,
         connected,
         extension_id: EXTENSION_ID.to_owned(),
         extension_path: assets_ok.then(|| ext_dir.to_string_lossy().into_owned()),
         browser,
+        profiles,
     })
 }
 
@@ -499,14 +506,85 @@ pub fn status(
         let installed = assets_ok && reg_ok;
         let connected = bridge.is_some_and(BrowserExtensionBridge::is_connected);
         let browser = bridge.and_then(BrowserExtensionBridge::browser_label);
+        let profiles = bridge
+            .map(BrowserExtensionBridge::profiles)
+            .unwrap_or_default();
         Ok(BrowserExtensionStatus {
             installed,
             connected,
             extension_id: EXTENSION_ID.to_owned(),
             extension_path: assets_ok.then(|| ext_dir.to_string_lossy().into_owned()),
             browser,
+            profiles,
         })
     }
+}
+
+/// Queries `status` and, when a local Host bridge endpoint is active, enriches
+/// `connected`, `browser`, and `profiles` from the live `BrowserExtensionBridge`.
+pub async fn status_live(state_dir: &Path) -> Result<BrowserExtensionStatus, ErrorCategory> {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let mut st = status(state_dir, None)?;
+    let Some((port, token)) = read_bridge_endpoint(state_dir) else {
+        return Ok(st);
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr)).await
+    else {
+        return Ok(st);
+    };
+    let (read_half, mut write_half) = stream.into_split();
+    let req = format!(
+        "{}\n",
+        serde_json::json!({ "type": "status", "token": token })
+    );
+    if tokio::time::timeout(
+        Duration::from_millis(1500),
+        write_half.write_all(req.as_bytes()),
+    )
+    .await
+    .is_err()
+        || tokio::time::timeout(Duration::from_millis(1500), write_half.flush())
+            .await
+            .is_err()
+    {
+        return Ok(st);
+    }
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(1500), reader.read_line(&mut line)).await
+    else {
+        return Ok(st);
+    };
+    if n == 0 {
+        return Ok(st);
+    }
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return Ok(st);
+    };
+    if reply.get("type").and_then(serde_json::Value::as_str) != Some("status_ok") {
+        return Ok(st);
+    }
+    if let Some(connected) = reply.get("connected").and_then(serde_json::Value::as_bool) {
+        st.connected = connected;
+    }
+    st.browser = reply
+        .get("browser")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if let Some(raw_profiles) = reply.get("profiles").cloned()
+        && let Ok(parsed) =
+            serde_json::from_value::<Vec<BrowserExtensionProfileStatus>>(raw_profiles)
+    {
+        st.profiles = parsed;
+    }
+    Ok(st)
 }
 
 pub(crate) fn read_bridge_endpoint(state_dir: &Path) -> Option<(u16, String)> {
@@ -540,6 +618,16 @@ pub struct LocalCdpSession {
 /// Host `BrowserExtensionBridge` IPC socket (e.g. for `chrome-devtools-mcp` / Antigravity).
 pub async fn request_local_cdp_session(
     state_dir: &Path,
+    scope: Option<CdpSessionScope>,
+    group_title: Option<String>,
+    group_color: Option<String>,
+) -> Result<LocalCdpSession, ErrorCategory> {
+    request_local_cdp_session_for_profile(state_dir, None, scope, group_title, group_color).await
+}
+
+pub async fn request_local_cdp_session_for_profile(
+    state_dir: &Path,
+    profile: Option<&str>,
     scope: Option<CdpSessionScope>,
     group_title: Option<String>,
     group_color: Option<String>,
@@ -580,6 +668,10 @@ pub async fn request_local_cdp_session(
     }
     if let Some(session_key) = resolved_session_key {
         req["sessionKey"] = serde_json::Value::String(session_key);
+    }
+    let trimmed_profile = profile.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(prof) = trimmed_profile {
+        req["profile"] = serde_json::Value::String(prof.to_owned());
     }
     let line = format!("{req}\n");
     write_half

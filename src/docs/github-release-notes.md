@@ -8,7 +8,19 @@ computer.
 
 ## Changes
 
-Styx `0.8.16` reduces MCP polling overhead, prevents `list_execution_tasks` bloat, and adds fixed-enum Gateway HTTP diagnostic reasons across all MCP clients (ChatGPT, Gemini Web, and generic MCP OAuth clients), building on `0.8.15` and `0.8.14`:
+Styx `0.8.17` enables concurrent multi-profile Chrome Extension bridge connections on a single Host (`profileId`, custom `profileLabel`, and `--profile` routing), building on `0.8.16`, `0.8.15`, and `0.8.14`:
+
+- **Chrome Extension `0.2.4` multi-profile identity & popup UI**:
+  - Added `"storage"` permission while preserving extension ID `cncjpfhbbnibdjkcheeimdfklfiknibl`.
+  - Persists a stable per-profile `styxProfileId` and optional `styxProfileLabel` in `chrome.storage.local`, reporting both in `extension.hello` and `styx.popup.getStatus`.
+  - Added read-only `Profile ID` and editable `Profile label` save controls in `popup.html` / `popup.js` (`styx.popup.setProfileLabel`), immediately re-emitting `extension.hello` to update Host registration without disconnecting.
+- **Host `BrowserExtensionBridge` multi-peer routing & CLI `--profile` selection**:
+  - Replaced single-peer replacement in `BrowserExtensionBridge` with concurrent per-profile registration (`peers` + live `ProfileSnapshot` map), in-place `extension.hello` label/tab refreshes, `Arc::ptr_eq` disconnect guards, and cross-profile `park_tab_group` / `close_tab_group` resolution.
+  - Preserved deterministic zero-config routing to `"default"` or the primary connected profile when `--profile` is omitted, while supporting exact `profileId` or unique case-insensitive `profileLabel` selection via `--profile` on `styx host browser-extension cdp-url` and `cdp-proxy`.
+  - Added live IPC `"status"` query (`status_live`) so `styx host browser-extension status` reports real-time connected state and active `profiles` details.
+- **Previous `0.8.16` baseline**:
+
+Styx `0.8.16` reduces MCP polling overhead, prevents `list_execution_tasks` bloat, and adds fixed-enum Gateway HTTP diagnostic reasons across all MCP clients (ChatGPT, Gemini Web, and generic MCP OAuth clients):
 
 - **Host `exec_tasks` & Gateway `ExecTask` yield improvements**:
   - Fixed `exec_tasks::Engine::read()` clamping every call to a single 100ms slice; `exec_command` and `write_stdin` now loop over bounded read slices until output completes, `max_output_tokens` is reached, or `yield_time_ms` expires.

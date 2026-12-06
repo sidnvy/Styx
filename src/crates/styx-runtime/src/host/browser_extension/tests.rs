@@ -3076,6 +3076,7 @@ async fn local_cdp_proxy_reconnects_across_host_bridge_restarts_and_handles_unav
         scope: None,
         group_title: Some("Antigravity".to_owned()),
         group_color: Some("cyan".to_owned()),
+        profile: None,
         bind_port: 0,
     })
     .await
@@ -4425,6 +4426,7 @@ async fn local_cdp_proxy_reuses_stable_tab_group_across_reconnects() {
         scope: None,
         group_title: Some("Antigravity".to_owned()),
         group_color: Some("cyan".to_owned()),
+        profile: None,
         bind_port: 0,
     })
     .await
@@ -5692,5 +5694,849 @@ console.log('E2E_UPLOAD_DOWNLOAD_RECOVERY_OK');
 
     http_stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(1), http_task).await;
+    bridge.shutdown().await;
+}
+
+async fn open_ipc_auth_connection(
+    ipc_port: u16,
+    token: &str,
+) -> (
+    tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let stream = TcpStream::connect(("127.0.0.1", ipc_port)).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let auth_line = format!("{}\n", json!({ "type": "auth", "token": token }));
+    write_half.write_all(auth_line.as_bytes()).await.unwrap();
+    write_half.flush().await.unwrap();
+    let mut reader = BufReader::new(read_half);
+    let mut ack = String::new();
+    reader.read_line(&mut ack).await.unwrap();
+    let ack_val: Value = serde_json::from_str(ack.trim()).unwrap();
+    assert_eq!(ack_val["type"], "auth_ok");
+    (reader, write_half)
+}
+
+#[tokio::test]
+async fn multiprofile_bridge_coexists_refreshes_replaces_and_routes() {
+    let state_dir = private_dir();
+    let manifest_root = private_dir();
+    let chrome_nm = manifest_root
+        .path()
+        .join("google-chrome/NativeMessagingHosts");
+    let fake_bin = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let dirs = vec![(chrome_nm.clone(), true)];
+    install_with_manifest_dirs(state_dir.path(), &fake_bin, &dirs).unwrap();
+
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (port, token) = read_bridge_endpoint(state_dir.path()).unwrap();
+
+    // Profile 1 connects
+    let (_r1, mut w1) = open_ipc_auth_connection(port, &token).await;
+    let hello1 = format!(
+        "{}\n",
+        json!({
+            "event": "extension.hello",
+            "params": {
+                "extensionId": EXTENSION_ID,
+                "profileId": "prof-work",
+                "profileLabel": "Work Profile",
+                "browser": "Chrome/158.0.0.0",
+                "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                "tabs": [{ "id": 1, "url": "https://work.example", "title": "Work", "active": true }]
+            }
+        })
+    );
+    w1.write_all(hello1.as_bytes()).await.unwrap();
+    w1.flush().await.unwrap();
+
+    // Profile 2 connects simultaneously without kicking Profile 1
+    let (_r2, mut w2) = open_ipc_auth_connection(port, &token).await;
+    let hello2 = format!(
+        "{}\n",
+        json!({
+            "event": "extension.hello",
+            "params": {
+                "extensionId": EXTENSION_ID,
+                "profileId": "prof-personal",
+                "profileLabel": "Personal",
+                "browser": "Chrome/158.0.0.0",
+                "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                "tabs": [
+                    { "id": 2, "url": "https://p1.example", "title": "P1", "active": true },
+                    { "id": 3, "url": "https://p2.example", "title": "P2", "active": false }
+                ]
+            }
+        })
+    );
+    w2.write_all(hello2.as_bytes()).await.unwrap();
+    w2.flush().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let st = status_with_manifest_dirs(state_dir.path(), &dirs, Some(&bridge)).unwrap();
+    assert!(st.connected);
+    assert_eq!(st.profiles.len(), 2);
+
+    // Same connection refreshes profileLabel in-place without disconnecting
+    let refresh1 = format!(
+        "{}\n",
+        json!({
+            "event": "extension.hello",
+            "params": {
+                "extensionId": EXTENSION_ID,
+                "profileId": "prof-work",
+                "profileLabel": "Work Renamed",
+                "browser": "Chrome/158.0.0.0",
+                "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                "tabs": [{ "id": 1, "url": "https://work.example", "title": "Work", "active": true }]
+            }
+        })
+    );
+    w1.write_all(refresh1.as_bytes()).await.unwrap();
+    w1.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let st_refreshed = status_with_manifest_dirs(state_dir.path(), &dirs, Some(&bridge)).unwrap();
+    let work_prof = st_refreshed
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == "prof-work")
+        .unwrap();
+    assert_eq!(work_prof.profile_label.as_deref(), Some("Work Renamed"));
+
+    // Routing resolution: exact ID, case-insensitive label, deterministic primary fallback, missing/ambiguous errors
+    assert_eq!(
+        bridge
+            .resolve_snapshot(Some("prof-work"))
+            .unwrap()
+            .profile_id,
+        "prof-work"
+    );
+    assert_eq!(
+        bridge
+            .resolve_snapshot(Some("personal"))
+            .unwrap()
+            .profile_id,
+        "prof-personal"
+    );
+    assert_eq!(
+        bridge.resolve_snapshot(None).unwrap().profile_id,
+        "prof-work"
+    );
+    assert!(bridge.resolve_snapshot(Some("unknown")).is_err());
+
+    // Live IPC status query returns connected=true and both profiles
+    let live = status_live(state_dir.path()).await.unwrap();
+    assert!(live.connected);
+    assert_eq!(live.profiles.len(), 2);
+
+    // Replacement connection for prof-work; delayed old w1 disconnect must NOT remove new w1_new
+    let (_r1_new, mut w1_new) = open_ipc_auth_connection(port, &token).await;
+    let hello1_new = format!(
+        "{}\n",
+        json!({
+            "event": "extension.hello",
+            "params": {
+                "extensionId": EXTENSION_ID,
+                "profileId": "prof-work",
+                "profileLabel": "Work V2",
+                "browser": "Chrome/158.0.0.0",
+                "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                "tabs": []
+            }
+        })
+    );
+    w1_new.write_all(hello1_new.as_bytes()).await.unwrap();
+    w1_new.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    drop(w1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let st_after_old_drop =
+        status_with_manifest_dirs(state_dir.path(), &dirs, Some(&bridge)).unwrap();
+    assert_eq!(st_after_old_drop.profiles.len(), 2);
+    let work_v2 = st_after_old_drop
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == "prof-work")
+        .unwrap();
+    assert_eq!(work_v2.profile_label.as_deref(), Some("Work V2"));
+
+    // When prof-personal is earliest remaining (prof-work reconnected after prof-personal), default points to prof-personal
+    assert_eq!(
+        bridge.resolve_snapshot(None).unwrap().profile_id,
+        "prof-personal"
+    );
+    // And after prof-personal disconnects, default falls back to prof-work V2
+    drop(w2);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        bridge.resolve_snapshot(None).unwrap().profile_id,
+        "prof-work"
+    );
+
+    // Session minting for specific profile returns clean loopback URLs (no ?profile= query string)
+    // and /cdp/<id>/json/version returns matching browser metadata.
+    let session = request_local_cdp_session_for_profile(
+        state_dir.path(),
+        Some("Work V2"),
+        Some(CdpSessionScope::SharedExisting),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!session.ws_endpoint.contains('?'));
+    assert!(!session.http_base_url.contains('?'));
+    let http_path_prefix = session
+        .http_base_url
+        .split_once("127.0.0.1:")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(_, path)| format!("/{path}"))
+        .unwrap();
+    let (http_status, http_body) = http_get_local(
+        bridge.ws_port(),
+        &format!("{http_path_prefix}/json/version"),
+    )
+    .await;
+    assert_eq!(http_status, 200);
+    let ver: Value = serde_json::from_str(&http_body).unwrap();
+    assert_eq!(ver["webSocketDebuggerUrl"], session.ws_endpoint);
+
+    drop(w1_new);
+    bridge.shutdown().await;
+}
+
+async fn spawn_mock_profile_peer(
+    ipc_port: u16,
+    token: &str,
+    profile_id: &str,
+    profile_label: &str,
+    tab_id: i64,
+    group_id: i64,
+    eval_tag: &'static str,
+) -> (
+    Arc<StdMutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let stream = TcpStream::connect(("127.0.0.1", ipc_port)).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(format!("{}\n", json!({ "type": "auth", "token": token })).as_bytes())
+        .await
+        .unwrap();
+    let mut ack = String::new();
+    reader.read_line(&mut ack).await.unwrap();
+    write_half
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "event": "extension.hello",
+                    "params": {
+                        "extensionId": EXTENSION_ID,
+                        "profileId": profile_id,
+                        "profileLabel": profile_label,
+                        "browser": format!("Chrome/{eval_tag}"),
+                        "userAgent": format!("Mozilla/5.0 {eval_tag}"),
+                        "tabs": []
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+
+    let recorded = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let recorded_ref = recorded.clone();
+    let mock_tabs = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let tabs_ref = mock_tabs.clone();
+    let handle = tokio::spawn(async move {
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let msg: Value = serde_json::from_str(line.trim()).unwrap();
+            line.clear();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_owned();
+            let params = msg["params"].clone();
+            recorded_ref
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            let reply = match method.as_str() {
+                "tabs.create" => {
+                    let tab = json!({
+                        "id": tab_id,
+                        "url": "about:blank",
+                        "title": "",
+                        "active": false,
+                        "groupId": group_id,
+                        "isolated": true,
+                    });
+                    tabs_ref.lock().unwrap().push(tab.clone());
+                    json!({ "id": id, "result": { "tab": tab, "groupId": group_id } })
+                }
+                "tabs.list" => {
+                    let tabs = tabs_ref.lock().unwrap().clone();
+                    json!({ "id": id, "result": { "tabs": tabs } })
+                }
+                "tabs.remove" => {
+                    let rm_id = params["tabId"].as_i64().unwrap_or(-1);
+                    tabs_ref
+                        .lock()
+                        .unwrap()
+                        .retain(|t| t["id"].as_i64() != Some(rm_id));
+                    json!({ "id": id, "result": { "ok": true } })
+                }
+                "debugger.attach" | "debugger.detach" | "tabGroups.collapse" => {
+                    json!({ "id": id, "result": { "ok": true } })
+                }
+                "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
+                    "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                        "targetId": format!("target-{tab_id}"),
+                        "type": "page",
+                        "url": "about:blank"
+                    }}}),
+                    "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                        "frame": { "id": format!("target-{tab_id}") }
+                    }}}),
+                    "Runtime.evaluate" => json!({ "id": id, "result": { "result": {
+                        "type": "string",
+                        "value": eval_tag
+                    }}}),
+                    _ => json!({ "id": id, "result": {} }),
+                },
+                _ => json!({ "id": id, "result": {} }),
+            };
+            if write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (recorded, handle)
+}
+
+#[tokio::test]
+async fn dual_profile_proxies_isolate_concurrent_cdp_sessions() {
+    let state_dir = private_dir();
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (ipc_port, token) = read_bridge_endpoint(state_dir.path()).unwrap();
+
+    let (calls_sid, task_sid) =
+        spawn_mock_profile_peer(ipc_port, &token, "prof-sid", "Sid", 101, 501, "sid-profile").await;
+    let (calls_tutu, task_tutu) = spawn_mock_profile_peer(
+        ipc_port,
+        &token,
+        "prof-tutu",
+        "TUTU",
+        202,
+        502,
+        "tutu-profile",
+    )
+    .await;
+    for _ in 0..40 {
+        if bridge.profiles().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(bridge.profiles().len(), 2);
+
+    let proxy_sid = LocalCdpProxy::start(LocalCdpProxyConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        scope: None,
+        group_title: Some("ProxySid".to_owned()),
+        group_color: Some("cyan".to_owned()),
+        profile: Some("Sid".to_owned()),
+        bind_port: 0,
+    })
+    .await
+    .unwrap();
+    let proxy_tutu = LocalCdpProxy::start(LocalCdpProxyConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        scope: None,
+        group_title: Some("ProxyTutu".to_owned()),
+        group_color: Some("purple".to_owned()),
+        profile: Some("TUTU".to_owned()),
+        bind_port: 0,
+    })
+    .await
+    .unwrap();
+
+    let ((st_sid, body_sid), (st_tutu, body_tutu)) = tokio::join!(
+        http_get_local(proxy_sid.port(), "/json/version"),
+        http_get_local(proxy_tutu.port(), "/json/version")
+    );
+    assert_eq!(st_sid, 200);
+    assert_eq!(st_tutu, 200);
+    let ver_sid: Value = serde_json::from_str(&body_sid).unwrap();
+    let ver_tutu: Value = serde_json::from_str(&body_tutu).unwrap();
+    assert_eq!(ver_sid["Browser"], "Chrome/sid-profile");
+    assert_eq!(ver_tutu["Browser"], "Chrome/tutu-profile");
+
+    let ws_url_sid = ver_sid["webSocketDebuggerUrl"].as_str().unwrap();
+    let ws_url_tutu = ver_tutu["webSocketDebuggerUrl"].as_str().unwrap();
+    assert!(!ws_url_sid.contains('?'));
+    assert!(!ws_url_tutu.contains('?'));
+
+    let (ws_sid, ws_tutu) = tokio::join!(async { ws_connect(ws_url_sid).await.unwrap() }, async {
+        ws_connect(ws_url_tutu).await.unwrap()
+    });
+
+    let run_targeted_eval = |mut ws: tokio_tungstenite::WebSocketStream<TcpStream>| async move {
+        ws.send(Message::Text(
+            json!({ "id": 1, "method": "Target.getTargets", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let target_id = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 1 {
+                break msg["result"]["targetInfos"][0]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        };
+        ws.send(Message::Text(
+            json!({
+                "id": 2,
+                "method": "Target.attachToTarget",
+                "params": { "targetId": target_id, "flatten": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let session_id = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 2 {
+                break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+            }
+        };
+        ws.send(Message::Text(
+            json!({
+                "id": 3,
+                "sessionId": session_id,
+                "method": "Runtime.evaluate",
+                "params": { "expression": "'whoami'" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let val = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 3 {
+                break msg["result"]["result"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        };
+        let _ = ws.close(None).await;
+        val
+    };
+
+    let (res_sid, res_tutu) = tokio::join!(run_targeted_eval(ws_sid), run_targeted_eval(ws_tutu));
+    assert_eq!(res_sid, "sid-profile");
+    assert_eq!(res_tutu, "tutu-profile");
+
+    // Verify zero cross-profile leakage in mock extension RPC logs
+    {
+        let sid_log = calls_sid.lock().unwrap();
+        assert!(
+            sid_log
+                .iter()
+                .any(|(m, _)| m == "Runtime.evaluate" || m == "debugger.sendCommand")
+        );
+        assert!(
+            sid_log
+                .iter()
+                .all(|(m, p)| { m != "debugger.attach" || p["tabId"].as_i64() == Some(101) })
+        );
+    }
+    {
+        let tutu_log = calls_tutu.lock().unwrap();
+        assert!(
+            tutu_log
+                .iter()
+                .all(|(m, p)| { m != "debugger.attach" || p["tabId"].as_i64() == Some(202) })
+        );
+    }
+
+    // park_tab_group(session_key) with profile: None still locates & parks secondary profile TUTU's group
+    let outcome = bridge.park_tab_group("cdp-proxy:ProxyTutu").await;
+    assert_eq!(outcome, TabGroupParkOutcome::Removed);
+
+    proxy_sid.shutdown().await;
+    proxy_tutu.shutdown().await;
+    bridge.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), task_sid).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), task_tutu).await;
+}
+
+#[tokio::test]
+#[ignore = "requires compiled styx binary via STYX_TEST_BIN"]
+async fn compiled_binary_dual_profile_native_messaging_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let styx_bin = PathBuf::from(std::env::var_os("STYX_TEST_BIN").expect("STYX_TEST_BIN"));
+    let state_dir = private_dir();
+    let nm_root = private_dir();
+    let dirs = vec![(
+        nm_root.path().join("google-chrome/NativeMessagingHosts"),
+        true,
+    )];
+    install_with_manifest_dirs(state_dir.path(), &styx_bin, &dirs).unwrap();
+
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+
+    async fn spawn_nm_profile(
+        styx_bin: &std::path::Path,
+        state_dir: &std::path::Path,
+        profile_id: &str,
+        profile_label: &str,
+        tab_id: i64,
+        group_id: i64,
+        eval_tag: &'static str,
+    ) -> (tokio::process::Child, tokio::task::JoinHandle<()>) {
+        let mut child = tokio::process::Command::new(styx_bin)
+            .args([
+                "__browser-extension-bridge",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn styx __browser-extension-bridge");
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+
+        async fn write_frame(stdin: &mut tokio::process::ChildStdin, val: Value) {
+            let payload = serde_json::to_vec(&val).unwrap();
+            let len = (payload.len() as u32).to_le_bytes();
+            stdin.write_all(&len).await.unwrap();
+            stdin.write_all(&payload).await.unwrap();
+            stdin.flush().await.unwrap();
+        }
+
+        // Wait for bridge.status hostConnected=true before sending extension.hello.
+        loop {
+            let mut len_buf = [0_u8; 4];
+            stdout.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut body = vec![0_u8; len];
+            stdout.read_exact(&mut body).await.unwrap();
+            let msg: Value = serde_json::from_slice(&body).unwrap();
+            if msg.get("type").and_then(Value::as_str) == Some("bridge.status")
+                && msg.get("hostConnected").and_then(Value::as_bool) == Some(true)
+            {
+                break;
+            }
+        }
+
+        write_frame(
+            &mut stdin,
+            json!({
+                "event": "extension.hello",
+                "params": {
+                    "extensionId": EXTENSION_ID,
+                    "profileId": profile_id,
+                    "profileLabel": profile_label,
+                    "browser": format!("Chrome/{eval_tag}"),
+                    "userAgent": format!("Mozilla/5.0 {eval_tag}"),
+                    "tabs": []
+                }
+            }),
+        )
+        .await;
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let mut len_buf = [0_u8; 4];
+                if stdout.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u32::from_le_bytes(len_buf) as usize;
+                let mut body = vec![0_u8; len];
+                if stdout.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                if msg.get("event").is_some() || msg.get("type").is_some() {
+                    continue;
+                }
+                let id = msg["id"].as_u64().unwrap();
+                let method = msg["method"].as_str().unwrap();
+                let params = &msg["params"];
+                let reply = match method {
+                    "tabs.create" => json!({
+                        "id": id,
+                        "result": {
+                            "tab": {
+                                "id": tab_id,
+                                "url": "about:blank",
+                                "title": "",
+                                "active": false,
+                                "groupId": group_id,
+                                "isolated": true
+                            },
+                            "groupId": group_id
+                        }
+                    }),
+                    "tabs.list" => json!({ "id": id, "result": { "tabs": [] } }),
+                    "debugger.attach" | "debugger.detach" | "tabGroups.collapse" => {
+                        json!({ "id": id, "result": { "ok": true } })
+                    }
+                    "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
+                        "Target.getTargetInfo" => json!({ "id": id, "result": { "targetInfo": {
+                            "targetId": format!("target-{tab_id}"),
+                            "type": "page",
+                            "url": "about:blank"
+                        }}}),
+                        "Page.getFrameTree" => json!({ "id": id, "result": { "frameTree": {
+                            "frame": { "id": format!("target-{tab_id}") }
+                        }}}),
+                        "Runtime.evaluate" => json!({ "id": id, "result": { "result": {
+                            "type": "string",
+                            "value": eval_tag
+                        }}}),
+                        _ => json!({ "id": id, "result": {} }),
+                    },
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let payload = serde_json::to_vec(&reply).unwrap();
+                let frame_len = (payload.len() as u32).to_le_bytes();
+                if stdin.write_all(&frame_len).await.is_err()
+                    || stdin.write_all(&payload).await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (child, handle)
+    }
+
+    let (mut nm_sid, _nm_task_sid) = spawn_nm_profile(
+        &styx_bin,
+        state_dir.path(),
+        "prof-sid",
+        "Sid",
+        101,
+        501,
+        "sid-bin-ok",
+    )
+    .await;
+    let (mut nm_tutu, _nm_task_tutu) = spawn_nm_profile(
+        &styx_bin,
+        state_dir.path(),
+        "prof-tutu",
+        "TUTU",
+        202,
+        502,
+        "tutu-bin-ok",
+    )
+    .await;
+
+    for _ in 0..40 {
+        if bridge.profiles().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(bridge.profiles().len(), 2);
+
+    // 1. Live CLI status command reports both connected profiles
+    let status_out = tokio::process::Command::new(&styx_bin)
+        .args([
+            "host",
+            "browser-extension",
+            "status",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["extension"]["connected"], true);
+    let profiles = status_json["extension"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+
+    // 2. CLI cdp-url for Sid, TUTU, and default (omitted --profile)
+    let mint_cli = |profile: Option<&str>| {
+        let mut cmd = tokio::process::Command::new(&styx_bin);
+        cmd.args([
+            "host",
+            "browser-extension",
+            "cdp-url",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--json",
+        ]);
+        if let Some(p) = profile {
+            cmd.args(["--profile", p]);
+        }
+        async move {
+            let out = cmd.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "cdp-url failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    let cdp_sid = mint_cli(Some("Sid")).await;
+    let cdp_tutu = mint_cli(Some("TUTU")).await;
+    let cdp_default = mint_cli(None).await;
+    let ws_sid_url = cdp_sid["wsEndpoint"].as_str().unwrap();
+    let ws_tutu_url = cdp_tutu["wsEndpoint"].as_str().unwrap();
+    assert!(!ws_sid_url.contains('?'));
+    assert!(!ws_tutu_url.contains('?'));
+    assert_eq!(cdp_sid["browser"], "Chrome/sid-bin-ok");
+    assert_eq!(cdp_tutu["browser"], "Chrome/tutu-bin-ok");
+    assert_eq!(cdp_default["browser"], "Chrome/sid-bin-ok");
+
+    // 3. Concurrent WebSocket CDP sessions across the two real native-messaging binaries
+    let (ws_sid, ws_tutu) = tokio::join!(async { ws_connect(ws_sid_url).await.unwrap() }, async {
+        ws_connect(ws_tutu_url).await.unwrap()
+    });
+    let eval_ws = |mut ws: tokio_tungstenite::WebSocketStream<TcpStream>| async move {
+        ws.send(Message::Text(
+            json!({ "id": 1, "method": "Target.getTargets", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let target_id = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 1 {
+                break msg["result"]["targetInfos"][0]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        };
+        ws.send(Message::Text(
+            json!({
+                "id": 2,
+                "method": "Target.attachToTarget",
+                "params": { "targetId": target_id, "flatten": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let sid = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 2 {
+                break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+            }
+        };
+        ws.send(Message::Text(
+            json!({
+                "id": 3,
+                "sessionId": sid,
+                "method": "Runtime.evaluate",
+                "params": { "expression": "'whoami'" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let val = loop {
+            let msg: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            if msg["id"] == 3 {
+                break msg["result"]["result"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        };
+        let _ = ws.close(None).await;
+        val
+    };
+    let (v1, v2) = tokio::join!(eval_ws(ws_sid), eval_ws(ws_tutu));
+    assert_eq!(v1, "sid-bin-ok");
+    assert_eq!(v2, "tutu-bin-ok");
+
+    let _ = nm_sid.kill().await;
+    let _ = nm_tutu.kill().await;
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_profile_default_backward_compatible_routing() {
+    let state_dir = private_dir();
+    let bridge = BrowserExtensionBridge::start(state_dir.path())
+        .await
+        .unwrap();
+    let (port, token) = read_bridge_endpoint(state_dir.path()).unwrap();
+
+    let (_r, mut w) = open_ipc_auth_connection(port, &token).await;
+    let hello = format!(
+        "{}\n",
+        json!({
+            "event": "extension.hello",
+            "params": {
+                "extensionId": EXTENSION_ID,
+                "browser": "Chrome/158.0.0.0",
+                "userAgent": "Mozilla/5.0 Chrome/158.0.0.0",
+                "tabs": []
+            }
+        })
+    );
+    w.write_all(hello.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(bridge.is_connected());
+    assert_eq!(bridge.resolve_snapshot(None).unwrap().profile_id, "default");
+    assert!(bridge.open_cdp_session().is_ok());
+
+    drop(w);
     bridge.shutdown().await;
 }
