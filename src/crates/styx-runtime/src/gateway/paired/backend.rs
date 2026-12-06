@@ -178,7 +178,12 @@ impl NativeExecDefaults {
         let cwd_file_uri = match &a.workdir {
             None => self.cwd_file_uri.clone(),
             Some(path) => {
-                let expanded = expand_workdir_tilde(path, &self.environment, windows)?;
+                let expanded = expand_workdir_tilde(
+                    path,
+                    &self.environment,
+                    &self.cwd_file_uri,
+                    &self.platform,
+                )?;
                 resolve_native_cwd(&self.cwd_file_uri, &expanded, windows)?
             }
         };
@@ -270,11 +275,85 @@ fn native_file_uri(path: &str, windows: bool) -> Result<String, &'static str> {
     }
     Ok(uri.into())
 }
+fn percent_decode_segment(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex_str =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| "invalid_workdir")?;
+            let val = u8::from_str_radix(hex_str, 16).map_err(|_| "invalid_workdir")?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid_workdir")
+}
+
+fn infer_home_from_cwd_uri(cwd_file_uri: &str, platform: &str) -> Option<String> {
+    let uri = url::Url::parse(cwd_file_uri).ok()?;
+    let segs: Vec<&str> = uri.path_segments()?.collect();
+    match platform {
+        "linux" => {
+            if segs.first() == Some(&"root") {
+                return Some("/root".to_owned());
+            }
+            if segs.len() >= 2 && segs[0] == "home" {
+                let user = percent_decode_segment(segs[1]).ok()?;
+                if !user.is_empty()
+                    && !matches!(user.as_str(), "." | "..")
+                    && !user.contains(['/', '\\', '\0'])
+                {
+                    return Some(format!("/home/{user}"));
+                }
+            }
+            None
+        }
+        "darwin" => {
+            if segs.len() >= 2 && segs[0] == "Users" {
+                let user = percent_decode_segment(segs[1]).ok()?;
+                if !user.is_empty()
+                    && !matches!(user.as_str(), "." | "..")
+                    && !user.contains(['/', '\\', '\0'])
+                {
+                    return Some(format!("/Users/{user}"));
+                }
+            }
+            None
+        }
+        "win32" => {
+            if segs.len() >= 3 && segs[1].eq_ignore_ascii_case("Users") {
+                let drive = segs[0];
+                if drive.len() == 2
+                    && drive.as_bytes()[0].is_ascii_alphabetic()
+                    && drive.ends_with(':')
+                {
+                    let user = percent_decode_segment(segs[2]).ok()?;
+                    if !user.is_empty()
+                        && !matches!(user.as_str(), "." | "..")
+                        && !user.contains(['/', '\\', '\0'])
+                    {
+                        return Some(format!("{drive}\\Users\\{user}"));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn expand_workdir_tilde(
     path: &str,
     env: &BTreeMap<String, String>,
-    windows: bool,
+    cwd_file_uri: &str,
+    platform: &str,
 ) -> Result<String, &'static str> {
+    let windows = platform == "win32";
     if path.contains('\0') {
         return Err("invalid_workdir");
     }
@@ -287,7 +366,7 @@ fn expand_workdir_tilde(
     let Some(rest) = rest else {
         return Ok(path.to_owned());
     };
-    let home = if windows {
+    let env_home = if windows {
         env.get("USERPROFILE").or_else(|| env.get("HOME"))
     } else {
         env.get("HOME")
@@ -295,7 +374,10 @@ fn expand_workdir_tilde(
     .map(String::as_str)
     .map(str::trim)
     .filter(|s| !s.is_empty() && !s.contains('\0'))
-    .ok_or("invalid_workdir")?;
+    .map(str::to_owned);
+    let home = env_home
+        .or_else(|| infer_home_from_cwd_uri(cwd_file_uri, platform))
+        .ok_or("invalid_workdir")?;
     let base = home.trim_end_matches(['/', '\\']);
     let sep = if windows { '\\' } else { '/' };
     if rest.is_empty() {

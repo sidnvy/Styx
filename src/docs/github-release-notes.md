@@ -8,7 +8,15 @@ computer.
 
 ## Changes
 
-Styx `0.8.18` adapts Styx MCP (`exec_command`, `write_stdin`) for long autonomous Task / Work loops in Gemini Web and ChatGPT, building on `0.8.17` and `0.8.16`:
+Styx `0.8.19` hardens autonomous Task / Work mode large-output draining and systemd `~` home expansion, building on `0.8.18` and `0.8.17`:
+
+- **End-to-end head+tail drain within `yield_time_ms` (`exec_tasks`)**:
+  - Updated `Engine::read()` to transition into bounded head+tail ring-buffer draining even when Codex still reports `ExecutionLiveness::Running` on pre-EOF buffered reads, draining until process exit (`exit_code` + `original_token_count` returned cleanly in 1 call) or until the `yield_time_ms` deadline expires.
+- **Standard home-prefix fallback for `workdir: ~` (`Gateway`)**:
+  - When systemd Host `environment` omits `HOME` (or `USERPROFILE`), `workdir: ~` / `~/...` infers the user home cleanly from `cwd` when it starts with `/home/<user>`, `/root`, `/Users/<user>`, or `<Drive>:\Users\<user>`, while still rejecting non-home directories.
+- **Previous `0.8.18` baseline**:
+
+Styx `0.8.18` adapts Styx MCP (`exec_command`, `write_stdin`) for long autonomous Task / Work loops in Gemini Web and ChatGPT:
 
 - **Autonomous large-output completion without zombie `pending` pagination (`exec_tasks`)**:
   - Mapped `max_output_tokens` properly at `4 bytes/token` up to `64 KiB` (`10000` default = `40 KiB`), eliminating unnecessary multi-turn polling on typical `go test` / `cargo` outputs.

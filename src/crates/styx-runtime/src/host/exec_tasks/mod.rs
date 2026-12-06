@@ -913,14 +913,22 @@ impl Engine<'_> {
             }
             let now = Instant::now();
             if accumulated.len() >= max_bytes
-                && liveness == ExecutionLiveness::Exited
-                && drain != OutputDrain::Drained
+                && (liveness == ExecutionLiveness::Exited || now < deadline)
                 && !r.start_unknown
                 && !r.input_unknown
                 && !r.stop_unknown
             {
                 return self
-                    .drain_exited_head_tail(id, r, &target, &accumulated, max_bytes, began)
+                    .drain_bounded_head_tail(
+                        id,
+                        r,
+                        &target,
+                        &accumulated,
+                        max_bytes,
+                        deadline,
+                        liveness,
+                        began,
+                    )
                     .await;
             }
             if now >= deadline || accumulated.len() >= max_bytes {
@@ -941,13 +949,16 @@ impl Engine<'_> {
             }
         }
     }
-    async fn drain_exited_head_tail(
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_bounded_head_tail(
         &self,
         id: u64,
         r: &mut Resource,
         target: &ResourceTarget,
         initial_output: &str,
         max_bytes: usize,
+        deadline: Instant,
+        initial_liveness: ExecutionLiveness,
         began: Instant,
     ) -> ExecTaskResult {
         let marker_reserve = if max_bytes < 160 {
@@ -970,8 +981,19 @@ impl Engine<'_> {
         let skip = remainder.len().saturating_sub(tail_retain);
         tail_buf.extend(&remainder[skip..]);
         let mut total_bytes = initial_output.len();
+        let mut cur_liveness = initial_liveness;
 
         while total_bytes < MAX_EXITED_DRAIN_BYTES {
+            let now = Instant::now();
+            if cur_liveness != ExecutionLiveness::Exited && now >= deadline {
+                break;
+            }
+            let slice_wait_ms = if cur_liveness == ExecutionLiveness::Exited {
+                0
+            } else {
+                deadline.saturating_duration_since(now).as_millis().min(100) as u32
+            };
+            let slice_started = Instant::now();
             r.cursor_unknown = true;
             let reply = self
                 .exchange(
@@ -982,7 +1004,7 @@ impl Engine<'_> {
                         grant_revision: r.binding.grant_revision(),
                         timeout_ms: 5_000,
                         max_bytes: 16_384,
-                        wait_ms: 0,
+                        wait_ms: slice_wait_ms,
                     },
                 )
                 .await;
@@ -1027,6 +1049,7 @@ impl Engine<'_> {
                 return res;
             }
             r.cursor_unknown = false;
+            cur_liveness = liveness;
             total_bytes = total_bytes.saturating_add(slice_output.len());
             if tail_retain > 0 && !slice_output.is_empty() {
                 let slice_bytes = slice_output.as_bytes();
@@ -1091,6 +1114,17 @@ impl Engine<'_> {
                     self.record_completed(id);
                 }
                 return success(result);
+            }
+            let after = Instant::now();
+            if slice_output.is_empty()
+                && slice_wait_ms > 0
+                && after < deadline
+                && slice_started.elapsed() < Duration::from_millis(10)
+            {
+                tokio::time::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(after)),
+                )
+                .await;
             }
         }
 
