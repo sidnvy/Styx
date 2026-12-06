@@ -642,24 +642,37 @@ fn write_diagnostic(mut out: impl Write, event: &impl Serialize) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GatewayHttpRejectReason(pub(crate) &'static str);
+
 #[derive(Serialize)]
 struct HttpFailureEvent {
     schema: u32,
     stage: &'static str,
     http_status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
-fn gateway_http_failure(status: http::StatusCode) -> Option<HttpFailureEvent> {
+fn gateway_http_failure(
+    status: http::StatusCode,
+    reason: Option<&'static str>,
+) -> Option<HttpFailureEvent> {
     (status.is_client_error() || status.is_server_error()).then_some(HttpFailureEvent {
         schema: 1,
         stage: "gateway_mcp_response",
         http_status: status.as_u16(),
+        reason,
     })
 }
-/// The existing diagnostic stream receives only a fixed stage and numeric HTTP
-/// status. No URI, request/response data, headers or upstream output is retained.
-/// A missing record is not evidence of where an upstream failure occurred.
-pub(crate) fn record_gateway_http_status(status: http::StatusCode) {
-    if let Some(event) = gateway_http_failure(status) {
+/// The existing diagnostic stream receives only a fixed stage, numeric HTTP
+/// status, and optional fixed-enum reason. No URI, request/response data,
+/// headers or upstream output is retained. A missing record is not evidence
+/// of where an upstream failure occurred.
+pub(crate) fn record_gateway_http_status_with_reason(
+    status: http::StatusCode,
+    reason: Option<&'static str>,
+) {
+    if let Some(event) = gateway_http_failure(status, reason) {
         write_diagnostic(std::io::stderr().lock(), &event);
     }
 }
@@ -1017,7 +1030,7 @@ mod tests {
         write_event(Broken, &stop, "tunnel_ready", None);
         write_diagnostic(
             Broken,
-            &gateway_http_failure(http::StatusCode::TOO_MANY_REQUESTS).unwrap(),
+            &gateway_http_failure(http::StatusCode::TOO_MANY_REQUESTS, None).unwrap(),
         );
         assert!(!stop.is_cancelled());
     }
@@ -1025,10 +1038,13 @@ mod tests {
     #[test]
     fn gateway_http_failures_record_numeric_status_without_success_noise() {
         for status in [200, 202, 301] {
-            assert!(gateway_http_failure(http::StatusCode::from_u16(status).unwrap()).is_none());
+            assert!(
+                gateway_http_failure(http::StatusCode::from_u16(status).unwrap(), None).is_none()
+            );
         }
         for status in [400, 429, 503] {
-            let event = gateway_http_failure(http::StatusCode::from_u16(status).unwrap()).unwrap();
+            let event =
+                gateway_http_failure(http::StatusCode::from_u16(status).unwrap(), None).unwrap();
             let mut bytes = Vec::new();
             write_diagnostic(&mut bytes, &event);
             assert_eq!(
@@ -1036,6 +1052,14 @@ mod tests {
                 serde_json::json!({"schema":1,"stage":"gateway_mcp_response","http_status":status})
             );
         }
+        let with_reason =
+            gateway_http_failure(http::StatusCode::BAD_REQUEST, Some("invalid_json")).unwrap();
+        let mut bytes = Vec::new();
+        write_diagnostic(&mut bytes, &with_reason);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"schema":1,"stage":"gateway_mcp_response","http_status":400,"reason":"invalid_json"})
+        );
     }
 
     #[test]

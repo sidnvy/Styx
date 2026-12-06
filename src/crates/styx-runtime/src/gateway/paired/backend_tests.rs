@@ -82,12 +82,18 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         assert_eq!(props["display_id"]["minimum"], 0);
     }
 
-    assert!(ExecArgs::parse(args(json!({"cmd":"printf x","login":false,"tty":false,"yield_time_ms":0.0,"max_output_tokens":1.0}))).is_ok());
+    assert!(
+        ExecArgs::parse(args(
+            json!({"cmd":"printf x","login":false,"tty":false,"yield_time_ms":0.0,"max_output_tokens":1.0})
+        ))
+        .is_ok()
+    );
+    assert!(ExecArgs::parse(args(json!({"cmd":"printf x","yield_time_ms":60000}))).is_ok());
     for v in [
         json!({"cmd":"x","login":null}),
         json!({"cmd":"x","tty":0}),
         json!({"cmd":"x","yield_time_ms":0.5}),
-        json!({"cmd":"x","yield_time_ms":30001}),
+        json!({"cmd":"x","yield_time_ms":60001}),
         json!({"cmd":"x","max_output_tokens":0}),
         json!({"cmd":"x","owner":"other"}),
         json!({"cmd":"x\u{0000}"}),
@@ -95,7 +101,28 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
     ] {
         assert!(ExecArgs::parse(args(v)).is_err());
     }
-    assert!(WriteArgs::parse(args(json!({"session_id":1.0,"chars":""}))).is_ok());
+    assert!(
+        WriteArgs::parse(args(
+            json!({"session_id":1.0,"chars":"","yield_time_ms":60000})
+        ))
+        .is_ok()
+    );
+    assert!(
+        WriteArgs::parse(args(
+            json!({"session_id":1.0,"chars":"","yield_time_ms":60001})
+        ))
+        .is_err()
+    );
+    let exec_budget = Call::ExecTask {
+        owner: crate::host::protocol::wire::OwnerRef {
+            owner_id: OwnerId::try_from("owner-a").unwrap(),
+            owner_epoch: styx_contracts::identity::OwnerEpoch::try_from("epoch-a").unwrap(),
+        },
+        grant_revision: 1,
+        command: ExecTaskCommand::List,
+    }
+    .response_budget();
+    assert_eq!(exec_budget, Some(std::time::Duration::from_secs(75)));
     for v in [
         json!({"session_id":0}),
         json!({"session_id":1_u64<<48}),

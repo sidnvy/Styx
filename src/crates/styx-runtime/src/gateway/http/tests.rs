@@ -728,8 +728,18 @@ fn actual_http_failures_emit_only_status_and_keep_rpc_stdout_clean() {
         .collect();
     assert_eq!(
         events,
-        [401, 404, 400].map(|status| {
-            serde_json::json!({"schema":1,"stage":"gateway_mcp_response","http_status":status})
+        [
+            (401, "unauthenticated"),
+            (404, "invalid_path"),
+            (400, "invalid_json"),
+        ]
+        .map(|(status, reason)| {
+            serde_json::json!({
+                "schema": 1,
+                "stage": "gateway_mcp_response",
+                "http_status": status,
+                "reason": reason
+            })
         })
     );
 }

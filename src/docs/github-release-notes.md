@@ -8,7 +8,15 @@ computer.
 
 ## Changes
 
-Styx `0.8.15` completes non-destructive MCP tool annotations across the public Gateway schema so MCP OAuth clients (including Gemini Web) honor user `Always allow` read/write settings without per-call Destructive confirmation prompts, building on the `0.8.14` Linux Hyprland shared foreground adapter and `0.8.13` / `0.8.12` / `0.8.11` baselines:
+Styx `0.8.16` reduces MCP polling overhead, prevents `list_execution_tasks` bloat, and adds fixed-enum Gateway HTTP diagnostic reasons across all MCP clients (ChatGPT, Gemini Web, and generic MCP OAuth clients), building on `0.8.15` and `0.8.14`:
+
+- **Host `exec_tasks` & Gateway `ExecTask` yield improvements**:
+  - Fixed `exec_tasks::Engine::read()` clamping every call to a single 100ms slice; `exec_command` and `write_stdin` now loop over bounded read slices until output completes, `max_output_tokens` is reached, or `yield_time_ms` expires.
+  - Raised default `yield_time_ms` to `10000` (`250` when `write_stdin` sends `chars`), raised maximum `yield_time_ms` to `60000`, raised `Call::ExecTask` relay response budget to `75s`, and documented these bounds in `PUBLIC-MCP-V1.json` alongside batching/checkpoint guidance.
+  - Added bounded retention (`MAX_RETAINED_COMPLETED_TASKS = 50`) in Host `exec_tasks` so `list_execution_tasks` stays compact while preserving all active/pending tasks.
+- **Gateway HTTP rejection diagnostics**:
+  - Attached fixed, zero-secret static `reason` labels to `gateway_mcp_response` HTTP 4xx/5xx diagnostics in `GatewayHttp` and `PublicMcp`.
+- **Previous `0.8.15` baseline**:
 
 - **Public MCP tool annotations (`PUBLIC-MCP-V1.json` / `PublicMcp`)**:
   - Added explicit `annotations` (`destructiveHint: false`, `readOnlyHint: true` for read-only inspection tools `list_execution_tasks` and `desktop_list_tools`) to `exec_command`, `write_stdin`, `list_execution_tasks`, `stop_execution_task`, `desktop_list_tools`, and `desktop_call`.

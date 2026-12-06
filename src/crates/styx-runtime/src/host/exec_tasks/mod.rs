@@ -7,7 +7,7 @@ use crate::providers::codex::ProcessAction;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,10 +15,13 @@ use styx_contracts::{capability::CapabilityId, error::ErrorCategory, identity::*
 use styx_core::operations::OwnerLease;
 use tokio::sync::Mutex as AsyncMutex;
 const SPEC_LIMIT: usize = 128 * 1024;
+const MAX_YIELD_TIME_MS: u32 = 60_000;
+const MAX_RETAINED_COMPLETED_TASKS: usize = 50;
 
 #[derive(Default)]
 pub(crate) struct State {
     sessions: Mutex<BTreeMap<u64, Arc<AsyncMutex<Resource>>>>,
+    completed_order: Mutex<VecDeque<u64>>,
     binding: Mutex<Option<Binding>>,
 }
 #[derive(Clone)]
@@ -156,7 +159,7 @@ impl Engine<'_> {
             } => {
                 if spec.get().len() > SPEC_LIMIT
                     || !(1..=10_000).contains(&max_output_tokens)
-                    || yield_time_ms > 30_000
+                    || yield_time_ms > MAX_YIELD_TIME_MS
                 {
                     return failure("invalid_arguments", None, false);
                 }
@@ -169,7 +172,7 @@ impl Engine<'_> {
                 yield_time_ms,
             } => {
                 if !(1..=10_000).contains(&max_output_tokens)
-                    || yield_time_ms > 30_000
+                    || yield_time_ms > MAX_YIELD_TIME_MS
                     || chars.len() > 65536
                 {
                     return failure("invalid_arguments", None, false);
@@ -673,10 +676,53 @@ impl Engine<'_> {
             &mut r,
             args.max_output_tokens.unwrap_or(10_000),
             args.yield_time_ms
-                .unwrap_or(if chars.is_empty() { 5_000 } else { 250 }),
+                .unwrap_or(if chars.is_empty() { 10_000 } else { 250 }),
             began,
         )
         .await
+    }
+    fn record_completed(&self, id: u64) {
+        let evicted = {
+            let mut order = self
+                .port
+                .coordinator
+                .exec_tasks()
+                .completed_order
+                .lock()
+                .expect("Host completed task order");
+            order.push_back(id);
+            let mut candidates = Vec::new();
+            while order.len() > MAX_RETAINED_COMPLETED_TASKS {
+                if let Some(old_id) = order.pop_front() {
+                    candidates.push(old_id);
+                }
+            }
+            candidates
+        };
+        if evicted.is_empty() {
+            return;
+        }
+        let exec_tasks = self.port.coordinator.exec_tasks();
+        for old_id in evicted {
+            if old_id == id {
+                continue;
+            }
+            let cell = exec_tasks
+                .sessions
+                .lock()
+                .expect("Host tasks")
+                .get(&old_id)
+                .cloned();
+            if let Some(cell) = cell
+                && cell.try_lock().is_ok_and(|g| g.completed.is_some())
+            {
+                exec_tasks
+                    .sessions
+                    .lock()
+                    .expect("Host tasks")
+                    .remove(&old_id);
+            }
+        }
     }
     async fn read(
         &self,
@@ -695,73 +741,128 @@ impl Engine<'_> {
         let Some(target) = r.target.clone() else {
             return failure("outcome_unknown", Some(id), true);
         };
-        // Current decoded cursor cannot resume. Conservatively poison before
-        // await; only a complete typed read clears the delivery uncertainty.
-        r.cursor_unknown = true;
-        let reply = self
-            .exchange(
-                &r.binding,
-                Call::Read {
-                    owner: r.binding.owner_ref(),
-                    target,
-                    grant_revision: r.binding.grant_revision(),
-                    timeout_ms: 5_000,
-                    max_bytes: max_bytes as u32,
-                    wait_ms: wait_ms.min(100),
-                },
-            )
-            .await;
-        let (chunks, liveness, drain, exit) = match reply {
-            Ok(Reply::Read {
-                chunks,
-                liveness,
-                output_drain,
-                exit_code,
-                ..
-            }) => (chunks, liveness, output_drain, exit_code),
-            Ok(Reply::Error {
-                category,
-                certainty,
-                cursor_may_be_consumed,
-            }) => {
-                return HostFailure {
+        let deadline = began + Duration::from_millis(u64::from(wait_ms));
+        let mut accumulated = String::new();
+        loop {
+            let remaining_bytes = max_bytes.saturating_sub(accumulated.len());
+            if remaining_bytes == 0 {
+                return success(json!({
+                    "wall_time_seconds": began.elapsed().as_secs_f64(),
+                    "output": accumulated,
+                    "session_id": id
+                }));
+            }
+            let slice_wait_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(100) as u32;
+            let slice_started = Instant::now();
+            // Current decoded cursor cannot resume. Conservatively poison before
+            // await; only a complete typed read clears the delivery uncertainty.
+            r.cursor_unknown = true;
+            let reply = self
+                .exchange(
+                    &r.binding,
+                    Call::Read {
+                        owner: r.binding.owner_ref(),
+                        target: target.clone(),
+                        grant_revision: r.binding.grant_revision(),
+                        timeout_ms: 5_000,
+                        max_bytes: remaining_bytes.min(16_384) as u32,
+                        wait_ms: slice_wait_ms,
+                    },
+                )
+                .await;
+            let (chunks, liveness, drain, exit) = match reply {
+                Ok(Reply::Read {
+                    chunks,
+                    liveness,
+                    output_drain,
+                    exit_code,
+                    ..
+                }) => (chunks, liveness, output_drain, exit_code),
+                Ok(Reply::Error {
                     category,
                     certainty,
                     cursor_may_be_consumed,
+                }) => {
+                    let mut res = HostFailure {
+                        category,
+                        certainty,
+                        cursor_may_be_consumed,
+                    }
+                    .read_result(&mut r.cursor_unknown, id);
+                    if !accumulated.is_empty() {
+                        res.value["output"] = json!(accumulated);
+                    }
+                    return res;
                 }
-                .read_result(&mut r.cursor_unknown, id);
-            }
-            _ => return failure("read_cursor_unknown", Some(id), true),
-        };
-        let output: String = chunks.into_iter().map(|c| c.text).collect();
-        if output.len() > max_bytes.saturating_mul(4).saturating_add(4) {
-            return failure("read_cursor_unknown", Some(id), true);
-        }
-        r.cursor_unknown = false;
-        if r.start_unknown
-            || r.input_unknown
-            || r.stop_unknown
-            || liveness == ExecutionLiveness::Unknown
-            || (drain == OutputDrain::Drained && liveness != ExecutionLiveness::Exited)
-        {
-            let mut result =
-                json!({"error":"outcome_unknown","uncertain":true,"session_id":id,"output":output});
-            if let Some(code) = exit {
-                result["observed_exit_code"] = json!(code);
-            }
-            return error(result);
-        }
-        let mut result = json!({"wall_time_seconds":began.elapsed().as_secs_f64(),"output":output});
-        if liveness == ExecutionLiveness::Exited && drain == OutputDrain::Drained {
-            let Some(code) = exit else {
-                return failure("outcome_unknown", Some(id), true);
+                _ => {
+                    let mut res = failure("read_cursor_unknown", Some(id), true);
+                    if !accumulated.is_empty() {
+                        res.value["output"] = json!(accumulated);
+                    }
+                    return res;
+                }
             };
-            result["exit_code"] = json!(code);
-            r.completed = Some(result.clone());
-        } else {
-            result["session_id"] = json!(id);
+            let slice_output: String = chunks.into_iter().map(|c| c.text).collect();
+            if slice_output.len() > remaining_bytes.saturating_mul(4).saturating_add(4) {
+                let mut res = failure("read_cursor_unknown", Some(id), true);
+                if !accumulated.is_empty() {
+                    res.value["output"] = json!(accumulated);
+                }
+                return res;
+            }
+            r.cursor_unknown = false;
+            accumulated.push_str(&slice_output);
+            if r.start_unknown
+                || r.input_unknown
+                || r.stop_unknown
+                || liveness == ExecutionLiveness::Unknown
+                || (drain == OutputDrain::Drained && liveness != ExecutionLiveness::Exited)
+            {
+                let mut result = json!({"error":"outcome_unknown","uncertain":true,"session_id":id,"output":accumulated});
+                if let Some(code) = exit {
+                    result["observed_exit_code"] = json!(code);
+                }
+                return error(result);
+            }
+            if liveness == ExecutionLiveness::Exited && drain == OutputDrain::Drained {
+                let Some(code) = exit else {
+                    let mut res = failure("outcome_unknown", Some(id), true);
+                    if !accumulated.is_empty() {
+                        res.value["output"] = json!(accumulated);
+                    }
+                    return res;
+                };
+                let mut result =
+                    json!({"wall_time_seconds":began.elapsed().as_secs_f64(),"output":accumulated});
+                result["exit_code"] = json!(code);
+                let newly_completed = r.completed.is_none();
+                r.completed = Some(result.clone());
+                if newly_completed {
+                    self.record_completed(id);
+                }
+                return success(result);
+            }
+            let now = Instant::now();
+            if now >= deadline || accumulated.len() >= max_bytes {
+                return success(json!({
+                    "wall_time_seconds": began.elapsed().as_secs_f64(),
+                    "output": accumulated,
+                    "session_id": id
+                }));
+            }
+            if slice_output.is_empty()
+                && slice_wait_ms > 0
+                && slice_started.elapsed() < Duration::from_millis(10)
+            {
+                tokio::time::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+                )
+                .await;
+            }
         }
-        success(result)
     }
 }
 

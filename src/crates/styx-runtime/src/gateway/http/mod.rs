@@ -274,7 +274,14 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
     ) -> Result<Response<HeldBody>, Infallible> {
         let authorized = self.policy.authorize(request.headers()).is_ok();
         let mut response = self.handle_inner(request).await;
-        crate::foreground::tunnel::record_gateway_http_status(response.status());
+        let reason = response
+            .extensions()
+            .get::<crate::foreground::tunnel::GatewayHttpRejectReason>()
+            .map(|r| r.0);
+        crate::foreground::tunnel::record_gateway_http_status_with_reason(
+            response.status(),
+            reason,
+        );
         if authorized {
             self.status_headers(&mut response);
         }
@@ -287,9 +294,9 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
         let principal = match self.policy.authorize(request.headers()) {
             Ok(p) => p,
             Err(crate::gateway::auth::GatewayAuthError::Unauthenticated) => {
-                return plain(StatusCode::UNAUTHORIZED);
+                return plain_reason(StatusCode::UNAUTHORIZED, "unauthenticated");
             }
-            Err(_) => return plain(StatusCode::FORBIDDEN),
+            Err(_) => return plain_reason(StatusCode::FORBIDDEN, "forbidden"),
         };
         self.handle_authorized(principal, request).await
     }
@@ -302,41 +309,46 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
         I::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         if self.stop.is_cancelled() {
-            return plain(StatusCode::SERVICE_UNAVAILABLE);
+            return plain_reason(StatusCode::SERVICE_UNAVAILABLE, "stopping");
         }
         if request.uri().path() != "/mcp" || request.uri().query().is_some() {
-            return plain(StatusCode::NOT_FOUND);
+            return plain_reason(StatusCode::NOT_FOUND, "invalid_path");
         }
         if !matches!(
             *request.method(),
             Method::GET | Method::POST | Method::DELETE
         ) {
-            return plain(StatusCode::METHOD_NOT_ALLOWED);
+            return plain_reason(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         let (mut parts, body) = request.into_parts();
         if parts.headers.get_all(SID).iter().count() > 1
             || parts.headers.get_all(VERSION).iter().count() > 1
         {
-            return plain(StatusCode::BAD_REQUEST);
+            return plain_reason(StatusCode::BAD_REQUEST, "duplicate_header");
         }
         let sid = match parts.headers.get(SID) {
             Some(v) => match v.to_str() {
                 Ok(s) if !s.is_empty() && s.len() <= 128 => Some(s.to_owned()),
-                _ => return plain(StatusCode::BAD_REQUEST),
+                _ => return plain_reason(StatusCode::BAD_REQUEST, "invalid_session_id_header"),
             },
             None => None,
         };
         let mut session = match &sid {
             Some(id) => match self.find_session(id) {
                 Some(s) if principal.matches_owner(&s.life.owner) && s.life.is_active() => Some(s),
-                _ => return plain(StatusCode::NOT_FOUND),
+                _ => return plain_reason(StatusCode::NOT_FOUND, "session_not_found"),
             },
             None => None,
         };
         let header_version = match parts.headers.get(VERSION) {
             Some(v) => match v.to_str() {
                 Ok(s) if s.len() <= 32 => Some(s.to_owned()),
-                _ => return plain(StatusCode::BAD_REQUEST),
+                _ => {
+                    return plain_reason(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_protocol_version_header",
+                    );
+                }
             },
             None => None,
         };
@@ -353,7 +365,7 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
                 || body.size_hint().exact() != Some(0)
                 || !body.is_end_stream()
             {
-                let mut response = plain(StatusCode::BAD_REQUEST);
+                let mut response = plain_reason(StatusCode::BAD_REQUEST, "unexpected_body");
                 response.headers_mut().insert(
                     http::header::CONNECTION,
                     http::HeaderValue::from_static("close"),
@@ -378,8 +390,8 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
             .await
             {
                 Ok(Ok(b)) => b.to_bytes(),
-                Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE),
-                Err(_) => return plain(StatusCode::REQUEST_TIMEOUT),
+                Ok(Err(_)) => return plain_reason(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+                Err(_) => return plain_reason(StatusCode::REQUEST_TIMEOUT, "body_read_timeout"),
             }
         };
         enum CallOwnerContext {
@@ -392,7 +404,7 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
         if parts.method == Method::POST {
             let message: ClientJsonRpcMessage = match serde_json::from_slice(&bytes) {
                 Ok(m) => m,
-                Err(_) => return plain(StatusCode::BAD_REQUEST),
+                Err(_) => return plain_reason(StatusCode::BAD_REQUEST, "invalid_json"),
             };
             match &message {
                 ClientJsonRpcMessage::Request(r) => match &r.request {
@@ -432,36 +444,48 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
                     | ClientRequest::ListPromptsRequest(_)
                     | ClientRequest::ListResourcesRequest(_)
                     | ClientRequest::ListResourceTemplatesRequest(_) => {}
-                    _ => return plain(StatusCode::BAD_REQUEST),
+                    _ => {
+                        return plain_reason(StatusCode::BAD_REQUEST, "unsupported_request_method");
+                    }
                 },
                 ClientJsonRpcMessage::Notification(n) => match &n.notification {
                     ClientNotification::InitializedNotification(_)
                     | ClientNotification::RootsListChangedNotification(_) => {}
                     ClientNotification::CancelledNotification(_) => cancel = true,
-                    _ => return plain(StatusCode::BAD_REQUEST),
+                    _ => {
+                        return plain_reason(
+                            StatusCode::BAD_REQUEST,
+                            "unsupported_notification_method",
+                        );
+                    }
                 },
-                _ => return plain(StatusCode::BAD_REQUEST),
+                _ => return plain_reason(StatusCode::BAD_REQUEST, "unsupported_message_kind"),
             }
             if sid.is_none() && initialize_version.is_none()
                 || sid.is_some() && initialize_version.is_some()
             {
-                return plain(StatusCode::BAD_REQUEST);
+                return plain_reason(StatusCode::BAD_REQUEST, "session_init_conflict");
             }
         } else if sid.is_none() || !bytes.is_empty() {
-            return plain(StatusCode::BAD_REQUEST);
+            return plain_reason(StatusCode::BAD_REQUEST, "missing_session_id");
         }
         let is_control = parts.method == Method::DELETE || cancel;
         if sid.is_none() {
             session = match self.admit_session(&principal) {
                 Ok(s) => Some(s),
-                Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE),
+                Err(_) => {
+                    return plain_reason(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "session_capacity_exceeded",
+                    );
+                }
             };
         }
         let Some(session) = session else {
-            return plain(StatusCode::BAD_REQUEST);
+            return plain_reason(StatusCode::BAD_REQUEST, "session_missing");
         };
         if !session.life.is_active() {
-            return plain(StatusCode::NOT_FOUND);
+            return plain_reason(StatusCode::NOT_FOUND, "session_closed");
         }
         // Exact header shim only after original auth and body/session version binding.
         if header_version.as_deref() == Some(OLDEST) {
@@ -483,7 +507,7 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
                         .transport_joined = true;
                     let _ = session.life.close();
                 }
-                return plain(StatusCode::BAD_REQUEST);
+                return plain_reason(StatusCode::BAD_REQUEST, "invalid_protocol_version");
             }
             #[cfg(test)]
             self.oldest_methods.fetch_or(
@@ -507,11 +531,11 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
                 .as_ref(),
         ) && header != negotiated
         {
-            return plain(StatusCode::BAD_REQUEST);
+            return plain_reason(StatusCode::BAD_REQUEST, "protocol_version_mismatch");
         }
 
         if !is_control && !session.life.is_active() {
-            return plain(StatusCode::NOT_FOUND);
+            return plain_reason(StatusCode::NOT_FOUND, "session_closed");
         }
         #[cfg(test)]
         if is_control {
@@ -539,7 +563,16 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> GatewayHttp<B> {
                 CallOwnerContext::PublicMcpSubject => self.public_mcp_subject_call(&principal),
             } {
                 Ok(call) => call,
-                Err(status) => return plain(status),
+                Err(status) => {
+                    return plain_reason(
+                        status,
+                        if status == StatusCode::TOO_MANY_REQUESTS {
+                            "conversation_capacity_exceeded"
+                        } else {
+                            "conversation_rejected"
+                        },
+                    );
+                }
             };
             logical_delivery = Some(call.conversation.life.clone());
             parts.extensions.insert(call);
@@ -836,6 +869,13 @@ impl<B: GatewayToolBackend + GatewayOwnerLifecycle> Drop for HttpServer<B> {
         self.app.close_conversations();
     }
 }
+fn plain_reason(status: StatusCode, reason: &'static str) -> Response<HeldBody> {
+    let mut r = plain(status);
+    r.extensions_mut()
+        .insert(crate::foreground::tunnel::GatewayHttpRejectReason(reason));
+    r
+}
+
 fn plain(status: StatusCode) -> Response<HeldBody> {
     let mut r = Response::new(HeldBody::new(Full::new(Bytes::new()).boxed(), None));
     *r.status_mut() = status;
