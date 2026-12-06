@@ -1029,7 +1029,11 @@ async fn handle_request<B: GatewayToolBackend + GatewayOwnerLifecycle>(
 
     let forwarded = Request::from_parts(parts, Full::new(body_bytes));
     let mut response = mcp.handle_authorized(principal, forwarded).await;
-    crate::foreground::tunnel::record_gateway_http_status(response.status());
+    let reason = response
+        .extensions()
+        .get::<crate::foreground::tunnel::GatewayHttpRejectReason>()
+        .map(|r| r.0);
+    crate::foreground::tunnel::record_gateway_http_status_with_reason(response.status(), reason);
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

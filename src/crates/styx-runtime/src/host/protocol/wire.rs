@@ -187,7 +187,9 @@ impl Call {
         }
         Some(match self {
             Self::BrowserSession { .. } => std::time::Duration::from_secs(85),
-            Self::SetCapabilities { .. } => std::time::Duration::from_secs(75),
+            Self::SetCapabilities { .. } | Self::ExecTask { .. } => {
+                std::time::Duration::from_secs(75)
+            }
             _ => std::time::Duration::from_secs(35),
         })
     }

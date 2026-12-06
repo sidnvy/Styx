@@ -96,7 +96,7 @@ fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_value(Value::Object(args)).map_err(|_| "invalid_arguments")
 }
 fn bounds(wait: Option<u32>, tokens: Option<usize>) -> Result<(), &'static str> {
-    if wait.is_some_and(|n| n > 30_000) || tokens.is_some_and(|n| !(1..=10_000).contains(&n)) {
+    if wait.is_some_and(|n| n > 60_000) || tokens.is_some_and(|n| !(1..=10_000).contains(&n)) {
         return Err("invalid_arguments");
     }
     Ok(())
@@ -433,7 +433,7 @@ impl PairedGatewayBackend {
             ExecTaskCommand::Run {
                 spec,
                 max_output_tokens: args.max_output_tokens.unwrap_or(10_000),
-                yield_time_ms: args.yield_time_ms.unwrap_or(1_000),
+                yield_time_ms: args.yield_time_ms.unwrap_or(10_000),
             },
         )
         .await
@@ -481,7 +481,7 @@ impl PairedGatewayBackend {
         let chars = args.chars.unwrap_or_default();
         let wait = args
             .yield_time_ms
-            .unwrap_or(if chars.is_empty() { 5_000 } else { 250 });
+            .unwrap_or(if chars.is_empty() { 10_000 } else { 250 });
         self.route_task(
             owner,
             args.environment_id.as_deref(),

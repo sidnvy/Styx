@@ -108,3 +108,210 @@ fn known_capacity_is_retryable_and_never_an_unknown_action() {
         "missing replies must retain uncertainty"
     );
 }
+
+fn fixture_admission_facts() -> styx_core::policy::AdmissionFacts {
+    use styx_contracts::{capability::*, error::Recovery};
+    styx_core::policy::AdmissionFacts {
+        device_id: "exec-tasks-test-device".try_into().unwrap(),
+        grant_revision: 1,
+        local_policy_allowed: true,
+        descriptor: CapabilityDescriptor {
+            contract_version: 1,
+            capability_id: CapabilityId::ExecRun,
+            scope: Scope::Host,
+            provider_id: "codex".try_into().unwrap(),
+            configured: true,
+            remote_grant: true,
+            availability: Availability::Available,
+            authorization: Authorization::Granted,
+            target_session: None,
+            reason: None,
+            observed_at: 1,
+            observation_generation: 1,
+            recovery: Recovery::None,
+        },
+        session_state: None,
+        current_observation: None,
+    }
+}
+
+#[tokio::test]
+async fn read_loops_over_slices_and_completes_command_within_yield_time_ms() {
+    use crate::providers::codex::CodexStdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use styx_core::operations::OperationLedger;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (adapter, io) = CodexStdio::fixture_io();
+    let (host, authority) = HostCoordinator::new_owned(
+        adapter,
+        OperationLedger::new("exec-tasks-test-host".try_into().unwrap()),
+        fixture_admission_facts(),
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = reads.clone();
+    let driver = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(io);
+        let mut lines = BufReader::new(reader).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let q: Value = serde_json::from_str(&line).unwrap();
+            let result = match q["method"].as_str().unwrap() {
+                "process/start" => json!({"processId": q["params"]["processId"]}),
+                "process/read" => {
+                    let n = reads_clone.fetch_add(1, Ordering::AcqRel);
+                    if n < 2 {
+                        json!({"chunks":[],"nextSeq":1,"exited":false,"exitCode":Value::Null,"closed":false,"failure":null})
+                    } else if n == 2 {
+                        json!({
+                            "chunks":[{"seq":1,"stream":"stdout","chunk":"ZGVtby1vawo="}],
+                            "nextSeq":2,
+                            "exited":true,
+                            "exitCode":0,
+                            "closed":true,
+                            "failure":null
+                        })
+                    } else {
+                        json!({"chunks":[],"nextSeq":2,"exited":true,"exitCode":0,"closed":true,"failure":null})
+                    }
+                }
+                other => panic!("unexpected native method {other}"),
+            };
+            writer
+                .write_all(format!("{}\n", json!({"id":q["id"],"result":result})).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let env = BTreeMap::new();
+    let engine = Engine {
+        port: operations::ExecPort {
+            coordinator: &host,
+            authority: &authority,
+            command_environment: &env,
+        },
+    };
+    let spec = serde_json::value::to_raw_value(&json!({
+        "argv": ["/bin/sh", "-c", "sleep 0.3 && echo demo-ok"],
+        "cwd_file_uri": "file:///owned",
+        "environment": {},
+        "tty": false
+    }))
+    .unwrap();
+    let result = engine
+        .handle(ExecTaskCommand::Run {
+            spec,
+            max_output_tokens: 1_000,
+            yield_time_ms: 2_000,
+        })
+        .await;
+    assert!(!result.is_error, "unexpected error: {}", result.value);
+    assert_eq!(result.value["exit_code"], json!(0));
+    assert_eq!(result.value["output"], json!("demo-ok\n"));
+    assert!(result.value.get("session_id").is_none());
+    assert!(reads.load(Ordering::Acquire) >= 3);
+
+    let _ = engine;
+    drop(authority);
+    host.close_exec_fixture_for_test().await;
+    driver.await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_tasks_are_pruned_beyond_fifty_while_pending_tasks_remain() {
+    use crate::providers::codex::CodexStdio;
+    use styx_core::operations::OperationLedger;
+
+    let (adapter, _io) = CodexStdio::fixture_io();
+    let (host, authority) = HostCoordinator::new_owned(
+        adapter,
+        OperationLedger::new("exec-prune-test-host".try_into().unwrap()),
+        fixture_admission_facts(),
+    )
+    .unwrap();
+    let env = BTreeMap::new();
+    let engine = Engine {
+        port: operations::ExecPort {
+            coordinator: &host,
+            authority: &authority,
+            command_environment: &env,
+        },
+    };
+    let owner_ref = OwnerRef {
+        owner_id: "host-exec-prune".try_into().unwrap(),
+        owner_epoch: "epoch-prune".try_into().unwrap(),
+    };
+    let lease = authority
+        .register_verified_owner(owner_ref.owner_id.clone(), owner_ref.owner_epoch.clone())
+        .unwrap();
+    let binding = Binding {
+        lease,
+        reference: owner_ref,
+        revision: host.grant_revision(),
+        generation: host.bootstrap_identity().1.clone(),
+    };
+
+    let pending_id = 9_999u64;
+    {
+        let mut sessions = host.exec_tasks().sessions.lock().unwrap();
+        sessions.insert(
+            pending_id,
+            Arc::new(AsyncMutex::new(Resource {
+                binding: binding.clone(),
+                target: None,
+                start_unknown: false,
+                input_unknown: false,
+                cursor_unknown: false,
+                pending_action: None,
+                start_refusal: None,
+                completed: None,
+                stop_action: None,
+                stop_unknown: false,
+                stop_requested: false,
+            })),
+        );
+        for id in 1..=55u64 {
+            sessions.insert(
+                id,
+                Arc::new(AsyncMutex::new(Resource {
+                    binding: binding.clone(),
+                    target: None,
+                    start_unknown: false,
+                    input_unknown: false,
+                    cursor_unknown: false,
+                    pending_action: None,
+                    start_refusal: None,
+                    completed: Some(
+                        json!({"exit_code": 0, "output": "", "wall_time_seconds": 0.1}),
+                    ),
+                    stop_action: None,
+                    stop_unknown: false,
+                    stop_requested: false,
+                })),
+            );
+        }
+    }
+    for id in 1..=55u64 {
+        engine.record_completed(id);
+    }
+
+    let listed = engine.handle(ExecTaskCommand::List).await;
+    assert!(!listed.is_error);
+    let tasks = listed.value["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 51);
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["session_id"] == json!(pending_id) && t["status"] == json!("pending"))
+    );
+    for evicted_id in 1..=5u64 {
+        assert!(!tasks.iter().any(|t| t["session_id"] == json!(evicted_id)));
+    }
+    for kept_id in 6..=55u64 {
+        assert!(tasks.iter().any(|t| t["session_id"] == json!(kept_id)));
+    }
+    let _ = engine;
+    drop(authority);
+    host.close_exec_fixture_for_test().await;
+}
