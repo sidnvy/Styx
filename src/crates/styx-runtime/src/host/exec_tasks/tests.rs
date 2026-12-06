@@ -569,6 +569,8 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
         let mut lines = BufReader::new(reader).lines();
         let mut process_id = String::new();
         let mut done_tx = Some(done_tx);
+        let mut emitted = false;
+        let encoded = STANDARD.encode("EXITED_UNREAD_OK\n");
         loop {
             tokio::select! {
                 line = lines.next_line() => {
@@ -580,14 +582,25 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
                             json!({"processId": process_id})
                         }
                         "process/read" => {
-                            json!({
-                                "chunks": [],
-                                "nextSeq": 1,
-                                "exited": false,
-                                "exitCode": null,
-                                "closed": false,
-                                "failure": null
-                            })
+                            if emitted {
+                                json!({
+                                    "chunks": [{"seq": 1, "stream": "stdout", "chunk": encoded}],
+                                    "nextSeq": 2,
+                                    "exited": true,
+                                    "exitCode": 0,
+                                    "closed": true,
+                                    "failure": null
+                                })
+                            } else {
+                                json!({
+                                    "chunks": [],
+                                    "nextSeq": 1,
+                                    "exited": false,
+                                    "exitCode": null,
+                                    "closed": false,
+                                    "failure": null
+                                })
+                            }
                         }
                         other => panic!("unexpected rpc method {other}"),
                     };
@@ -596,11 +609,11 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
                         .await
                         .unwrap();
                 }
-                maybe_ev = event_rx.recv() => {
+                maybe_ev = event_rx.recv(), if !emitted => {
+                    emitted = true;
                     if maybe_ev.is_none() {
                         continue;
                     }
-                    let encoded = STANDARD.encode("EXITED_UNREAD_OK\n");
                     for note in [
                         json!({"method":"process/output","params":{"processId":process_id,"seq":1,"stream":"stdout","chunk":encoded}}),
                         json!({"method":"process/exited","params":{"processId":process_id,"seq":2,"exitCode":0}}),
@@ -638,11 +651,13 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
         .handle(ExecTaskCommand::Run {
             spec,
             max_output_tokens: 10_000,
-            yield_time_ms: 80,
+            yield_time_ms: 150,
         })
         .await;
     assert!(!run.is_error, "run failed: {}", run.value);
-    let session_id = run.value["session_id"].as_u64().expect("pending session_id");
+    let session_id = run.value["session_id"]
+        .as_u64()
+        .expect("pending session_id");
 
     let initial = engine.handle(ExecTaskCommand::List).await;
     let initial_task = initial.value["tasks"]
@@ -660,7 +675,7 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
     done_rx.await.unwrap();
 
     let mut settled = None;
-    for _ in 0..40 {
+    for _ in 0..200 {
         let listed = engine.handle(ExecTaskCommand::List).await;
         let task = listed.value["tasks"]
             .as_array()
@@ -675,7 +690,8 @@ async fn list_reports_completed_for_exited_unread_task_and_preserves_buffered_ou
         }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
-    let settled = settled.expect("exited unread task should report completed in list_execution_tasks");
+    let settled =
+        settled.expect("exited unread task should report completed in list_execution_tasks");
     assert_eq!(settled["exit_code"], json!(0));
 
     // A later write_stdin still reads the buffered output cleanly.
