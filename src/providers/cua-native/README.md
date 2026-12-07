@@ -1,12 +1,12 @@
 # Pinned upstream Cua with narrow behavioral fixes
 
-Styx uses official Cua Driver 0.47.24 at the commit in `source.json`. Normal
+Styx uses official Cua Driver 0.73.3 at the commit in `source.json`. Normal
 snapshots, retained native elements, token resolution, sessions, permissions and
 cleanup belong to upstream. There are no Styx private AX tools, replacement
 snapshot/token stores, daemon observation methods, transport drain protocol or
 owned-proxy file-descriptor extension in this worker.
 
-`cua-0.47.24-styx-fixes.patch` retains only demonstrated behavior differences:
+`cua-0.73.3-styx-fixes.patch` retains only demonstrated behavior differences:
 
 - On macOS and Windows, an internal `styx_strict_text:true` flag on standard
   `set_value` selects

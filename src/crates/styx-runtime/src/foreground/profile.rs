@@ -265,7 +265,7 @@ impl LoadedProfile {
         )? {
             return Ok(None);
         }
-        if self.cua_version.as_deref() != Some("cua-driver 0.47.24")
+        if self.cua_version.as_deref() != Some("cua-driver 0.73.3")
             || !self.inventory.has_worker(NativeExternalWorker::CuaNative)
         {
             return Err(ProfileError::UntrustedRelease);

@@ -892,7 +892,7 @@ impl CuaOpenSlot {
             if !info
                 .server_info
                 .as_ref()
-                .is_some_and(|v| v.name == "cua-driver" && v.version == "0.47.24")
+                .is_some_and(|v| v.name == "cua-driver" && v.version == "0.73.3")
             {
                 return Err(CuaError::ProtocolMismatch);
             }
