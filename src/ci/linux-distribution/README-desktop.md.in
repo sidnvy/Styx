@@ -24,7 +24,10 @@ Styx uses your systemd user services and follows your desktop login lifecycle,
 including when this computer also runs the Gateway. Desktop installation does
 not enable systemd linger.
 
-Use `styx quit` to stop Styx and `styx start` to start it again. To remove its
-user services while retaining your configuration, run `styx uninstall`.
+Use `styx quit` to stop Styx and `styx start` to start it again. On desktop
+sessions with a `StatusNotifierItem` bar (Hyprland/Quickshell/Waybar, KDE,
+GNOME AppIndicator), `styx tray` starts automatically on login to show status
+and pause/resume Styx (and exits cleanly on headless systems). To remove user
+services and tray autostart while retaining your configuration, run `styx uninstall`.
 Install a newer package through its same `./install.sh` entry; the installer
 updates an existing setup and preserves its configuration.

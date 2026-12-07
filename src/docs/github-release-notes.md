@@ -8,6 +8,16 @@ computer.
 
 ## Changes
 
+Styx `0.8.23` adds a native Linux desktop system tray (`styx tray`) and hardens outbound Host → Gateway connections against silent half-open drops, building on `0.8.22`:
+
+- **Linux desktop system tray (`styx tray`)**:
+  - Added a pure-Rust D-Bus `StatusNotifierItem` + `com.canonical.dbusmenu` tray UI compatible with Hyprland/Quickshell/Waybar, KDE, and GNOME AppIndicator, backed by an ephemeral `$XDG_RUNTIME_DIR/styx/runtime-status-*.json` live status mirror.
+  - Visualizes `Connected`, `Connecting / Reconnecting`, `Stopped (Paused)`, and `Attention` (`desktop_session_not_ready`, `gateway_connect_failed`, failed services) with status-badged icons, rich tooltips, Pause/Resume (`Stop Styx` / `Start Styx`), `Copy Status Summary`, `Open Logs`, and `Quit Tray (Keep Styx Running)`.
+  - Gracefully exits `0` in headless/SSH sessions without a desktop session bus, and integrates automatically into Linux desktop `install`, `setup`, `upgrade`, and `uninstall` (`styx-tray.service` + `~/.config/autostart/styx-tray.desktop`).
+- **Outbound Host → Gateway zombie/half-open recovery (`styx-runtime`)**:
+  - Added active WebSocket `Ping`/`Pong` keepalive heartbeats (`15s` interval / `10s` pong timeout), safe OS TCP keepalive + Linux `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`/`TCP_USER_TIMEOUT` socket options, and immediate `probe_now()` triggers on wall-clock suspend/resume jumps, `if-addrs` network/WARP interface changes, and Linux `logind` `PrepareForSleep` events.
+- **Previous `0.8.22` baseline**:
+
 Styx `0.8.22` updates the pinned upstream `cua-driver` worker from `0.47.24` (`b168ff39fe`) to `0.73.3` (`f59b340e09`), building on `0.8.21`:
 
 - **Cua Driver `0.73.3` upstream bump & rebased Styx patch (`src/providers/cua-native`)**:

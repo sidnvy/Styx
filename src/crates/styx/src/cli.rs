@@ -28,6 +28,12 @@ mod setup;
 mod setup_prompt;
 #[path = "status_view.rs"]
 mod status_view;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "tray.rs"]
+mod tray;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "tray_install.rs"]
+mod tray_install;
 
 #[path = "upgrade.rs"]
 mod upgrade;
@@ -102,6 +108,12 @@ enum Command {
     /// Start this user's configured Linux services, retaining the existing pairing.
     #[cfg(target_os = "linux")]
     Start {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Run the native Linux StatusNotifierItem desktop tray for Styx.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    Tray {
         #[arg(long)]
         root: Option<PathBuf>,
     },
@@ -1302,6 +1314,8 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
     match cli.command {
         #[cfg(target_os = "linux")]
         Command::Start { root } => setup_result(lifecycle::run(root, true).await),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        Command::Tray { root } => setup_result(tray::run(root).await),
         Command::Quit { state_dir, json } => {
             #[cfg(target_os = "linux")]
             {
@@ -1482,9 +1496,17 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
             let cancel = CancellationToken::new();
             let (events, mut received) = tokio::sync::mpsc::channel(16);
             let output_cancel = cancel.clone();
+            let mirror_state_dir =
+                matches!(role, NativeComponentArg::Host).then(|| state_dir.clone());
             let output = tokio::spawn(async move {
                 let mut healthy = true;
+                let mut recorder = mirror_state_dir
+                    .as_deref()
+                    .map(styx_runtime::platform::linux::runtime_status::Recorder::new);
                 while let Some(event) = received.recv().await {
+                    if let Some(rec) = recorder.as_mut() {
+                        rec.record(&event);
+                    }
                     if healthy && write_json(&event).is_err() {
                         healthy = false;
                         output_cancel.cancel();

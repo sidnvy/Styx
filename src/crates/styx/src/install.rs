@@ -271,6 +271,10 @@ pub(super) async fn run(options: Options) -> Result<(), Failure> {
         }
         let previous = previous_command(&bin, None, &pin).await?;
         link(&payload, &bin, previous.as_deref())?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if matches!(mode, Mode::Desktop) {
+            super::tray_install::install_best_effort(&bin).await;
+        }
         println!("Installed Styx: {}", bin.join("styx").display());
         if setup {
             if matches!(mode, Mode::Gateway) {

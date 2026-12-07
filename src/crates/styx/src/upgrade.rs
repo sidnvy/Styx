@@ -481,6 +481,7 @@ mod linux {
             return Err(error);
         }
         let answers = setup::Answers::load(&root.join("inputs/setup-intent.json"))?;
+        let refresh_tray = answers.role != setup::Role::Gateway;
         if answers.role == setup::Role::Hub
             && plan.roles.iter().any(|r| r.role == Role::Host && r.running)
             && plan
@@ -497,6 +498,9 @@ mod linux {
         complete_install(&root, &plan, answers)?;
         remove(&work.join("plan.json"))?;
         remove(&work.join("selection.json"))?;
+        if refresh_tray {
+            crate::cli::tray_install::refresh_after_upgrade_best_effort(&plan.command.bin).await;
+        }
         println!(
             "Styx updated to {}. Settings, pairing and service preferences were kept.",
             plan.version
@@ -632,7 +636,12 @@ mod linux {
                 .iter()
                 .all(|r| same_release(&r.selection, &plan.target))
         {
+            let refresh_tray = answers.role != setup::Role::Gateway;
             complete_install(&root, &plan, answers)?;
+            if refresh_tray {
+                crate::cli::tray_install::refresh_after_upgrade_best_effort(&plan.command.bin)
+                    .await;
+            }
             println!(
                 "Styx {} is already selected; the CLI entry is up to date.",
                 plan.version

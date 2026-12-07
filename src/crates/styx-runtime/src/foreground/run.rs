@@ -528,6 +528,158 @@ mod connection_recovery_tests {
             assert!(!retryable_connect_error(code));
         }
     }
+
+    #[test]
+    fn sleep_resume_detection_flags_only_wall_clock_jumps_past_monotonic_elapsed() {
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Normal 5s tick with minor NTP drift
+        assert!(!detect_sleep_resume(
+            base,
+            base + Duration::from_secs(6),
+            Duration::from_secs(5),
+        ));
+        // Clock jumped backwards (NTP adjust) -> not sleep resume
+        assert!(!detect_sleep_resume(
+            base + Duration::from_secs(10),
+            base,
+            Duration::from_secs(5),
+        ));
+        // Real suspend/resume: monotonic slept 5s while wall clock advanced 90s
+        assert!(detect_sleep_resume(
+            base,
+            base + Duration::from_secs(90),
+            Duration::from_secs(5),
+        ));
+    }
+
+    #[test]
+    fn network_fingerprint_ignores_loopback_and_detects_interface_or_ip_changes() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let lo = if_addrs::Interface {
+            name: "lo".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: Ipv4Addr::LOCALHOST,
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+                prefixlen: 8,
+                broadcast: None,
+            }),
+            index: Some(1),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        };
+        let wlan_a = if_addrs::Interface {
+            name: "wlan0".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefixlen: 24,
+                broadcast: None,
+            }),
+            index: Some(2),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        };
+        let warp = if_addrs::Interface {
+            name: "CloudflareWARP".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: Ipv4Addr::new(100, 96, 0, 15),
+                netmask: Ipv4Addr::new(255, 192, 0, 0),
+                prefixlen: 10,
+                broadcast: None,
+            }),
+            index: Some(3),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: true,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        };
+        let before = normalize_network_addrs(vec![wlan_a.clone(), lo.clone()]);
+        let same_reordered = normalize_network_addrs(vec![wlan_a.clone(), lo]);
+        assert_eq!(before, same_reordered);
+        assert_eq!(
+            before,
+            vec![(
+                "wlan0".to_string(),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            )]
+        );
+        let after_warp = normalize_network_addrs(vec![wlan_a, warp]);
+        assert_ne!(before, after_warp);
+    }
+}
+
+fn detect_sleep_resume(
+    prev_wall: std::time::SystemTime,
+    now_wall: std::time::SystemTime,
+    mono_elapsed: Duration,
+) -> bool {
+    now_wall
+        .duration_since(prev_wall)
+        .ok()
+        .is_some_and(|wall_elapsed| {
+            wall_elapsed > mono_elapsed.saturating_add(Duration::from_secs(5))
+        })
+}
+
+fn normalize_network_addrs(addrs: Vec<if_addrs::Interface>) -> Vec<(String, std::net::IpAddr)> {
+    let mut out: Vec<(String, std::net::IpAddr)> = addrs
+        .into_iter()
+        .filter(|iface| !iface.is_loopback())
+        .map(|iface| {
+            let ip = iface.ip();
+            (iface.name, ip)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn network_fingerprint() -> Option<Vec<(String, std::net::IpAddr)>> {
+    if_addrs::get_if_addrs().ok().map(normalize_network_addrs)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+async fn watch_linux_sleep_resume(
+    link_probe: crate::host::link::LinkProbe,
+    stop: CancellationToken,
+) {
+    use futures_util::StreamExt;
+    let Ok(conn) = tokio::select!(
+        _ = stop.cancelled() => return,
+        res = zbus::Connection::system() => res,
+    ) else {
+        return;
+    };
+    let Ok(rule) = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.login1.Manager")
+        .and_then(|b| b.member("PrepareForSleep"))
+        .map(|b| b.build())
+    else {
+        return;
+    };
+    let Ok(mut stream) = tokio::select!(
+        _ = stop.cancelled() => return,
+        res = zbus::MessageStream::for_match_rule(rule, &conn, Some(8)) => res,
+    ) else {
+        return;
+    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            next = stream.next() => next,
+        };
+        let Some(Ok(message)) = next else { break };
+        if let Ok(false) = message.body().deserialize::<bool>() {
+            link_probe.probe_now();
+        }
+    }
 }
 
 fn retryable_connect_error(code: &str) -> bool {
@@ -1018,14 +1170,41 @@ async fn run_owned(
                         // The paired protocol sends it only after the drain-enable
                         // response has actually been sent on this exact link.
                         let connection_generation = link.generation().clone();
+                        let link_probe = link.probe();
                         let (ready, mut readiness) = tokio::sync::oneshot::channel();
                         let result = {
                             let maintenance_stop = CancellationToken::new();
+                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                            let sleep_watcher = Some(tokio::spawn(watch_linux_sleep_resume(
+                                link_probe.clone(),
+                                maintenance_stop.clone(),
+                            )));
+                            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                            let sleep_watcher: Option<
+                                tokio::task::JoinHandle<()>,
+                            > = None;
+                            let mut prev_wall = std::time::SystemTime::now();
+                            let mut prev_mono = tokio::time::Instant::now();
+                            let mut prev_net = network_fingerprint();
                             let housekeeping = async {
                                 loop {
                                     tokio::select! {
                                         _=maintenance_stop.cancelled()=>return None::<ForegroundError>,
                                         _=tokio::time::sleep(Duration::from_secs(5))=>{},
+                                    }
+                                    let now_wall = std::time::SystemTime::now();
+                                    let now_mono = tokio::time::Instant::now();
+                                    let mono_elapsed =
+                                        now_mono.saturating_duration_since(prev_mono);
+                                    let wake_jumped =
+                                        detect_sleep_resume(prev_wall, now_wall, mono_elapsed);
+                                    let next_net = network_fingerprint();
+                                    let net_changed = next_net != prev_net;
+                                    prev_wall = now_wall;
+                                    prev_mono = now_mono;
+                                    prev_net = next_net;
+                                    if wake_jumped || net_changed {
+                                        link_probe.probe_now();
                                     }
                                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                     if admitted.service_scope.is_some()
@@ -1063,7 +1242,7 @@ async fn run_owned(
                             tokio::pin!(housekeeping);
                             tokio::pin!(running);
                             let mut awaiting_ready = true;
-                            loop {
+                            let run_result = loop {
                                 tokio::select! {
                                     biased;
                                     // A known terminal link wins over a queued
@@ -1085,10 +1264,15 @@ async fn run_owned(
                                         if let Some(error)=error { failure=Some(error); }
                                         // Stop/failure requests drain the SAME
                                         // live protocol future, never drop it.
+                                        maintenance_stop.cancel();
                                         break running.await;
                                     },
                                 }
+                            };
+                            if let Some(watcher) = sleep_watcher {
+                                let _ = watcher.await;
                             }
+                            run_result
                         };
 
                         let observed =

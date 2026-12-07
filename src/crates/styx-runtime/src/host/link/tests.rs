@@ -235,6 +235,7 @@ async fn strict_tls_wss_data_heartbeat_limits_close_cleanup_batch() {
 async fn failed_io_task_refuses_cleanup_success_and_still_joins_sibling() {
     let (outgoing, _) = mpsc::channel(1);
     let (_, incoming) = mpsc::channel(1);
+    let (probe, _) = mpsc::channel(1);
     let joined = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = joined.clone();
     let link = HostWssLink {
@@ -243,6 +244,7 @@ async fn failed_io_task_refuses_cleanup_success_and_still_joins_sibling() {
         generation: "failed-io-generation".try_into().unwrap(),
         outgoing,
         incoming,
+        probe,
         stop: CancellationToken::new(),
         tasks: vec![
             tokio::spawn(async { panic!("injected transport task failure") }),
@@ -257,4 +259,175 @@ async fn failed_io_task_refuses_cleanup_success_and_still_joins_sibling() {
         Err(LinkError::Closed)
     );
     assert!(joined.load(Ordering::Acquire));
+}
+
+#[test]
+fn heartbeat_state_machine_handles_pong_timeout_and_immediate_probe() {
+    let config = HeartbeatConfig {
+        ping_interval: Duration::from_secs(15),
+        pong_timeout: Duration::from_secs(10),
+        write_timeout: Duration::from_secs(5),
+    };
+    let start = tokio::time::Instant::now();
+    let mut hb = Heartbeat::new(start, config);
+    assert_eq!(hb.tick(start + Duration::from_secs(10)), Ok(false));
+    assert_eq!(hb.tick(start + Duration::from_secs(15)), Ok(true));
+    assert_eq!(hb.tick(start + Duration::from_secs(20)), Ok(false));
+    assert_eq!(hb.tick(start + Duration::from_secs(25)), Err(()));
+
+    let mut hb = Heartbeat::new(start, config);
+    assert_eq!(hb.tick(start + Duration::from_secs(15)), Ok(true));
+    hb.pong(start + Duration::from_secs(16));
+    assert_eq!(hb.tick(start + Duration::from_secs(26)), Ok(false));
+    assert_eq!(hb.tick(start + Duration::from_secs(31)), Ok(true));
+
+    // probe_now sends immediately when idle and tightens deadline when in-flight
+    let mut hb = Heartbeat::new(start, config);
+    assert!(hb.trigger_probe(start + Duration::from_secs(1)));
+    assert!(!hb.trigger_probe(start + Duration::from_secs(2)));
+    assert_eq!(hb.tick(start + Duration::from_secs(6)), Err(()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tcp_keepalive_sets_socket_options_on_loopback_stream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (_server, _) = listener.accept().await.unwrap();
+    configure_tcp_keepalive(&client);
+    let enabled = nix::sys::socket::getsockopt(&client, nix::sys::socket::sockopt::KeepAlive)
+        .expect("SO_KEEPALIVE readable on unix stream");
+    assert!(enabled);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        assert_eq!(
+            nix::sys::socket::getsockopt(&client, nix::sys::socket::sockopt::TcpKeepIdle).unwrap(),
+            15
+        );
+        assert_eq!(
+            nix::sys::socket::getsockopt(&client, nix::sys::socket::sockopt::TcpKeepInterval)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            nix::sys::socket::getsockopt(&client, nix::sys::socket::sockopt::TcpKeepCount).unwrap(),
+            3
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        nix::sys::socket::getsockopt(&client, nix::sys::socket::sockopt::TcpUserTimeout).unwrap(),
+        20_000
+    );
+}
+
+#[tokio::test]
+async fn blackholed_peer_without_pong_closes_link_after_heartbeat_timeout() {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        // Accept TCP and hold raw WebSocket bytes without ever writing a Pong.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _server = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let client_ws = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
+    let mut link = HostWssLink::from_socket(
+        client_ws,
+        "wss://fixture.invalid/host-link".into(),
+        "blackhole-hb-gen".try_into().unwrap(),
+        HeartbeatConfig {
+            ping_interval: Duration::from_millis(60),
+            pong_timeout: Duration::from_millis(80),
+            write_timeout: Duration::from_millis(100),
+        },
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(1), link.recv())
+        .await
+        .expect("blackholed link must end on pong timeout");
+    assert!(ended.is_none());
+    link.shutdown(Duration::from_secs(1)).await.unwrap();
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn healthy_pong_keeps_link_alive_and_probe_now_detects_blackhole_quickly() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (blackhole_tx, mut blackhole_rx) = oneshot::channel::<()>();
+    let (blackhole_entered_tx, blackhole_entered_rx) = oneshot::channel::<()>();
+    let (ping_seen_tx, mut ping_seen_rx) = mpsc::channel::<()>(8);
+    let accept_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut blackhole_rx => {
+                    // Hold the socket open without reading or replying (simulates a blackholed NAT/WARP drop;
+                    // note unsplit WebSocketStream::next auto-flushes Pong if polled).
+                    let _ = blackhole_entered_tx.send(());
+                    break;
+                }
+                frame = server.next() => {
+                    match frame {
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ping_seen_tx.try_send(());
+                            let _ = server.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let _server_held = server;
+        std::future::pending::<()>().await;
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let client_ws = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
+    let mut link = HostWssLink::from_socket(
+        client_ws,
+        "wss://fixture.invalid/host-link".into(),
+        "probe-now-gen".try_into().unwrap(),
+        HeartbeatConfig {
+            ping_interval: Duration::from_millis(80),
+            pong_timeout: Duration::from_millis(100),
+            write_timeout: Duration::from_millis(100),
+        },
+    );
+
+    // Wait for at least two healthy Ping/Pong exchanges without closing
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), ping_seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(180), link.recv())
+            .await
+            .is_err(),
+        "healthy link must stay open across pong replies"
+    );
+
+    // Flip server into blackhole mode, trigger immediate probe, and expect fast close
+    let probe = link.probe();
+    let _ = blackhole_tx.send(());
+    blackhole_entered_rx.await.unwrap();
+    probe.probe_now();
+    let ended = tokio::time::timeout(Duration::from_secs(1), link.recv())
+        .await
+        .expect("probe_now must end blackholed link promptly");
+    assert!(ended.is_none());
+    link.shutdown(Duration::from_secs(1)).await.unwrap();
+    accept_task.abort();
 }
