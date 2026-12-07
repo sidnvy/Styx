@@ -16,7 +16,7 @@ import {macLocalDevelopmentConfig,macLocalDevelopmentRunTarget,macLocalDevelopme
 test('Mac producer follows the shared Cua source pin and rejects the retired worker',()=>{
   const pin=JSON.parse(fs.readFileSync(new URL('../../providers/cua-native/source.json',import.meta.url),'utf8'));
   assert.equal(requirePinnedMacCuaVersion(`cua-driver ${pin.upstream_version}`),`cua-driver ${pin.upstream_version}`);
-  for(const version of ['cua-driver 0.36.0','cua-driver 0.47.24 extra','other-driver 0.47.24'])
+  for(const version of ['cua-driver 0.36.0','cua-driver 0.73.3 extra','other-driver 0.73.3'])
     assert.throws(()=>requirePinnedMacCuaVersion(version),/pinned_cua_version_required/);
 });
 

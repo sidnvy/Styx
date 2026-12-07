@@ -332,7 +332,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"owned-fixture","version":"1"}}}),
         );
         let init_response = server(
-            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"cua-driver","version":"0.47.24"}}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"cua-driver","version":"0.73.3"}}}),
         );
         let gate = new_gate().await;
         gate.admit_send(&init).unwrap();
@@ -350,7 +350,7 @@ mod tests {
         let wrong = new_gate().await;
         wrong.admit_send(&init).unwrap();
         let response = server(
-            json!({"jsonrpc":"2.0","id":99,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"cua-driver","version":"0.47.24"}}}),
+            json!({"jsonrpc":"2.0","id":99,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"cua-driver","version":"0.73.3"}}}),
         );
         assert!(wrong.admit_receive(&response).is_err());
         let peer = new_gate().await;

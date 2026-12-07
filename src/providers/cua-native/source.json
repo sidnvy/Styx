@@ -1,68 +1,68 @@
 {
   "schema": 1,
   "upstream_repository": "https://github.com/trycua/cua",
-  "upstream_commit": "b168ff39fef15d993ab66facce9b0027ea556dce",
-  "upstream_version": "0.47.24",
-  "official_archive_sha256": "8a2b76c50cffd076b40c29c593e69d51b51c2563b6bf51dc1926d1dac9558cfe",
-  "archive_root_mtime": 1794515309,
-  "patch": "cua-0.47.24-styx-fixes.patch",
-  "patch_sha256": "24814b3154a11ea39cd11bcd4339c1a1c093d09097b7efc18daedc0490ad86e4",
+  "upstream_commit": "f59b340e09a48a9bad90ef96ee5fdbe17c4c8c9a",
+  "upstream_version": "0.73.3",
+  "official_archive_sha256": "d2ea2c8e49af531d82bc51d1ea79234314c304d1632e3caec20104dde48cc2cb",
+  "archive_root_mtime": 1796600578,
+  "patch": "cua-0.73.3-styx-fixes.patch",
+  "patch_sha256": "3fabf179c55c91d73c5f4405e8ecbf6075c4e19a7daa6f63d137cf38f5043eb8",
   "files": [
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/atspi/native.rs",
-      "original_sha256": "5df205dd3655ffb37980a3bef9e85328efd02be510621fca2297564c7cbef776",
-      "original_git_blob_sha1": "bae6dee0c127c3528cf22944a11c48e4531df668",
-      "final_sha256": "09cd164e5c6b8dedda1800a1e3e928d19f5ed8cd87a0453b7cfb1bf9942657e9",
-      "original_bytes": 372519,
-      "final_bytes": 375485
+      "original_sha256": "2e7eaca2def82228a9f1e16e25e1e57aa4b94af469e2342ccd1493e72030b514",
+      "original_git_blob_sha1": "1c1dbeef9e7a5960a2731d9acdd53b513dd613a7",
+      "final_sha256": "4728d226b1423d51851c57dfe1f91984bbba93ebfc5498c38b0c3e2f87dc268d",
+      "original_bytes": 438113,
+      "final_bytes": 441093
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/set_value.rs",
-      "original_sha256": "5974a5db61b1502e884afc62412ca24ce7570c65df792d99ab6c4d865b8ae16a",
-      "original_git_blob_sha1": "afc79917bcdde5ad37f6caf87fdda71d17274693",
-      "final_sha256": "de283f2824a4d9d100edaa099d122aea5590399cfdd6a6d8decd888dc371b14a",
-      "original_bytes": 24727,
-      "final_bytes": 25243
+      "original_sha256": "e074bd68a5457e0157eb61290358f81cb5f035d9ee53698f47f851b018ef66d1",
+      "original_git_blob_sha1": "f42858c6b338a658d3cd383a05fbe2d9efc0137f",
+      "final_sha256": "2dc8a1563b4f3528efb291e434641caf90b4f5d5077bb36e4e6c051e19504fad",
+      "original_bytes": 26272,
+      "final_bytes": 26788
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-windows/src/capture.rs",
-      "original_sha256": "7c91cd28bc3be14ffca815c1f9f78de94f2996d498732b9c59d7821b4b8bf8c9",
-      "original_git_blob_sha1": "bf1f6147c43a4910280216639a6069ada2d55669",
-      "final_sha256": "789b32a76e90071643d6f5c762ec7416213b88ece4b029e5dbdbd674e3b5b46e",
-      "original_bytes": 35666,
-      "final_bytes": 37048
+      "original_sha256": "66acb99b1e4cf9be6148f98c1400fc728f6f1515f381b210d87000ee03541a8d",
+      "original_git_blob_sha1": "2ae24315a685bf960ab200f45f133fb7c71100f0",
+      "final_sha256": "6a050c3122a12d01422447b068918ebe27b342146932ec1eb08eb455c2634ac4",
+      "original_bytes": 60201,
+      "final_bytes": 61595
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs",
-      "original_sha256": "efcca068e1ab571ce2ee668e37038bc9b8e97027559fa8d33fb1c7dceb6307ef",
-      "original_git_blob_sha1": "e200056bd17d15915322c573c10c6949d9bb8bec",
-      "final_sha256": "61fa61608b34facc525c678428102986161a2b7379134f57e70a6234b5d451fa",
-      "original_bytes": 63172,
-      "final_bytes": 63954
+      "original_sha256": "250204ff71613834a0551ec56bfa7f772fc97008bcf8248bcb1d3ff9c68f0fae",
+      "original_git_blob_sha1": "f140d4d2b15ce4aa5dd217f4c410327f056960b0",
+      "final_sha256": "625ba29f1405c93f75a10beb2f6a3c3cbceae8ae9452343eb49e96bfc86d6086",
+      "original_bytes": 67966,
+      "final_bytes": 68748
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs",
-      "original_sha256": "213e29c1bd1bd55b21050f8c344e25989a6b083d1bb91ff44f282dbdcf04d1ff",
-      "original_git_blob_sha1": "3fb9b6942ba17c2f4db8fef616ae51812f79f176",
-      "final_sha256": "ff05f843b43b2b5ed1466a8ef4e9d726c0af2b9db1ff2ec6a53ebf0e797c0e16",
-      "original_bytes": 77115,
-      "final_bytes": 78646
+      "original_sha256": "fde83fc3e83e8b3ab1e33a392f0085f157add88c90c3d639eaf2219ff550267a",
+      "original_git_blob_sha1": "8b35a1d8b74f78d2a10d4b0d574b8dd8f33169e3",
+      "final_sha256": "d4c820ed73e1701a9265598d95904c237a1cc99b1d8474182e33cbdd73bfb312",
+      "original_bytes": 77044,
+      "final_bytes": 78575
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/type_text.rs",
-      "original_sha256": "bc69507bf3e3fa3e68b24f8da25c0640a22e6fa1f465c48f33b3bb80299d1676",
-      "original_git_blob_sha1": "abd52cc5754bf573b941d5327c2ab0fcd189f4e0",
-      "final_sha256": "bda42ff35ee7830fcf146068b2cf34f716e5751113073a46cae8366f3a901dce",
-      "original_bytes": 55800,
-      "final_bytes": 57396
+      "original_sha256": "25356596eabf99310b73e554b15279024d76cfe83650545a97c5ae381e7c805a",
+      "original_git_blob_sha1": "94e5ca54987eb4740ea97df0d94bb94461219568",
+      "final_sha256": "f121705372dc9b38aabab71622bdb4501cc62ccc7646aa6202b02e349dfd72ab",
+      "original_bytes": 61640,
+      "final_bytes": 62945
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/wayland/mod.rs",
-      "original_sha256": "78b37958274cbf1956712d78b6be1cfa4484f0fa3478e2dd1c08ed178161820d",
-      "original_git_blob_sha1": "13c2d2278efd629e04238d7232e80d39efded4f7",
-      "final_sha256": "2a831d4ed8bea62ed97d70b37491d2e4d20a30b1dc06939b99183fd32d6a6e28",
-      "original_bytes": 210680,
-      "final_bytes": 212171
+      "original_sha256": "7fffd69a854af5d72ac5c44fa1876e0f56b62fb81f1a9bf721265f4e2b4b82e7",
+      "original_git_blob_sha1": "f7f4618a9655880195b14a6bbe9d551fa730550a",
+      "final_sha256": "22c5aca6614c09f54f658c093a47e87bcc6caa96a1a95c335857484a65eb5374",
+      "original_bytes": 236485,
+      "final_bytes": 238317
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/wayland/virtual_keyboard.rs",
@@ -74,35 +74,35 @@
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/wayland/hyprland.rs",
-      "original_sha256": "bb2038bfe9313e46b12a4bb317934b1f379f881ff4766989095a6ce0903a42c1",
-      "original_git_blob_sha1": "f16e4ed3716ec7f7bfee124412970f18fdbd0204",
-      "final_sha256": "f2f56d6ed22c36fee0d84119c77f418f0a158cf405eedcec68e5acc79dd4add8",
-      "original_bytes": 70767,
-      "final_bytes": 74129
+      "original_sha256": "3a115bfade9da8d976045a16a353509e6922537e7e6e4b50b98669bc6ebda743",
+      "original_git_blob_sha1": "6eec838d13ed1df59396c34813a61a2fddd2c0c4",
+      "final_sha256": "ea92cf339c83f22a952004ab41523151a4048a68cf4006d4338d82b24b07ae84",
+      "original_bytes": 76875,
+      "final_bytes": 80237
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/check_permissions.rs",
-      "original_sha256": "e9779306fd15837d3fe4a00d17fcc5316b69823a3dcafd3411b7df26e4e9b8f8",
-      "original_git_blob_sha1": "b2569be008ed21d136c7db8d43b1df27aacdbb83",
-      "final_sha256": "8e3222a78070ca378ce9bc0a806aba24ce52a1c4dbb8d6538dad0a02a31df63d",
-      "original_bytes": 3969,
-      "final_bytes": 4041
+      "original_sha256": "aaafff9dde92133ee8f2e973d75f7a6009d81d84eb689ab6277c957c6d6dbb87",
+      "original_git_blob_sha1": "aa5976dc103c2cfbbb1333c96a7dcda62d8d86a3",
+      "final_sha256": "ec140c61074c1ace3ea37fffabf72ca157912fb67239048dc88684fd9458fe4c",
+      "original_bytes": 4016,
+      "final_bytes": 4088
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/wayland/niri/keyboard.rs",
-      "original_sha256": "6d6a55d1477f0683b8030219ae5e226292044d9d674a12a55c767776797af32c",
-      "original_git_blob_sha1": "e755809ef2ca700a1feebe05f475def9020358d6",
-      "final_sha256": "3e740107c4a3715be84c01dce3c633ac57af3f7a62353f27824237fe33fb23f8",
-      "original_bytes": 46043,
-      "final_bytes": 53675
+      "original_sha256": "88a915877f505fcc489e4a926b916ccf044b6b1955d38d4d05e9300b71a0d6ff",
+      "original_git_blob_sha1": "e9ed8473c0910213c56c73189b3b1c26c00d468f",
+      "final_sha256": "039efa37ffab9bf3798fa0957334a9120979b558f61173d2dc7633644529242d",
+      "original_bytes": 46048,
+      "final_bytes": 53938
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/atspi/mod.rs",
-      "original_sha256": "35db8c3bda7512c0ec1d08ee6c8312c6cc2f45b63398bee70403ee8e661faa76",
-      "original_git_blob_sha1": "eb94839bcf1f721d16c0efd5cebbb2d518ff7ed8",
-      "final_sha256": "cd1892273174b7c1cbe94c1f23606a76c2678eb38d7c0fd29b886130f89e1203",
-      "original_bytes": 49672,
-      "final_bytes": 49911
+      "original_sha256": "c7d29594a388368d54f8f94550df685049335baefc06b02ffe3f8e2e975f9888",
+      "original_git_blob_sha1": "580267741555bd38cd53b36eee8c44d5841d87ff",
+      "final_sha256": "d03cd0a71b0c045fd52d6fd309564226cc565eddddcf9e9d1f215a85ca70bf8a",
+      "original_bytes": 54970,
+      "final_bytes": 55209
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/tests/set_value_outcome.rs",
@@ -114,11 +114,11 @@
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/interaction/mod.rs",
-      "original_sha256": "4b7ee3c51dbe27c92eac1315b8d6bdaa6b071f3fa909fc6d1368c3218b7470a1",
-      "original_git_blob_sha1": "22754f3290ae799e0b5cb9eb5ec7b4d637564e3a",
-      "final_sha256": "2990f070ec62356fb0fa701665955c1d81872ab031006f3096e762f92d77d094",
-      "original_bytes": 24123,
-      "final_bytes": 25605
+      "original_sha256": "4b1858d72bf60c4bc5ebbc8c73203c51cf3efe33735eb5756dd4746e852d4b2e",
+      "original_git_blob_sha1": "708c82fcf87975fa7f55fec9fe23f9ec3dbe4e2b",
+      "final_sha256": "1890a2668ede892d6562d8064c25da8c234933afd4597fa63585360bfdd142bd",
+      "original_bytes": 26669,
+      "final_bytes": 28151
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/bring_to_front.rs",
@@ -130,19 +130,19 @@
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/click.rs",
-      "original_sha256": "326bb65961d9f68288206e8bfb6c31a2dc4f5af768045f68c7d424483d8ef2e7",
-      "original_git_blob_sha1": "c69f88c336cc7becbe5652cd71c6ab67328f4004",
-      "final_sha256": "3207d795fcf35b8fd3cdaf0b11afb846bd72016ae42951d8f5f6ddd1c4186249",
-      "original_bytes": 93306,
-      "final_bytes": 94653
+      "original_sha256": "9c71089c739fab6c85e51801f027bc9eaf9f43ab08988d53a70e1f593daa20f6",
+      "original_git_blob_sha1": "8b9783636a6424955c4a8400459996943d92c401",
+      "final_sha256": "bd36bce84e52120cc36f7557873970b46bcc4628512dbdd2e0f15282aa6fe5eb",
+      "original_bytes": 100947,
+      "final_bytes": 102294
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/impl_.rs",
-      "original_sha256": "ad47dfa56be4a5914ee1ad1c0151aa0ed10caa9dbb34f85061ed4de1b8bc9562",
-      "original_git_blob_sha1": "67b2d8a7a8f9fec95b42ffc71ea770ddda2f05db",
-      "final_sha256": "34f6178a3d0621f402405105d676d2693622b2d6e6e8340e0b9f64d74b3539ec",
-      "original_bytes": 206926,
-      "final_bytes": 207741
+      "original_sha256": "01fbcbf9756daf8b8c4637db7d3b7864edf3ebb675743fea2abaf4f0990b1188",
+      "original_git_blob_sha1": "709f7bd695299e54f1063b080ee751dfb906bf69",
+      "final_sha256": "154b8dae0308e27656c7a9960dd91049ed1f7a402fa83d6f84bf2a9283e00dd3",
+      "original_bytes": 223738,
+      "final_bytes": 224720
     },
     {
       "path": "libs/cua-driver/rust/crates/platform-linux/src/tools/right_click.rs",
@@ -165,8 +165,8 @@
     "--features",
     "cua-driver/portal-input"
   ],
-  "upstream_lock_sha256": "c454ac5d2bb8356d95a80edf15dcf9570ec8c5a9de917615839139b656a76f7f",
-  "patched_lock_sha256": "c454ac5d2bb8356d95a80edf15dcf9570ec8c5a9de917615839139b656a76f7f",
+  "upstream_lock_sha256": "a84479fb5e401887dad8dc894c4e7d561775f119eae96e7479f8e81f61df11ba",
+  "patched_lock_sha256": "a84479fb5e401887dad8dc894c4e7d561775f119eae96e7479f8e81f61df11ba",
   "native_private_tools": [],
   "public_styx_catalog_changed": true,
   "strict_text_argument": null,

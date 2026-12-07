@@ -8,6 +8,13 @@ computer.
 
 ## Changes
 
+Styx `0.8.22` updates the pinned upstream `cua-driver` worker from `0.47.24` (`b168ff39fe`) to `0.73.3` (`f59b340e09`), building on `0.8.21`:
+
+- **Cua Driver `0.73.3` upstream bump & rebased Styx patch (`src/providers/cua-native`)**:
+  - Updated pinned `cua-driver-rs` archive (`f59b340e09a48a9bad90ef96ee5fdbe17c4c8c9a`), `source.json`, runtime/CI/host version pins, and `native-source-pins.json`.
+  - Rebases all retained Styx Cua fixes cleanly onto `0.73.3` while absorbing upstream macOS capture/env, Windows DXGI/pointer, and Linux/Hyprland improvements.
+- **Previous `0.8.21` baseline**:
+
 Styx `0.8.21` settles already-exited tasks passively in `list_execution_tasks`, building on `0.8.19`, `0.8.18`, and `0.8.17`:
 
 - **Passive exited-task completion reporting (`exec_tasks` / `CodexStdio`)**:

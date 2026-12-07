@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision an immutable, checksum-pinned Cua v0.47.24 binary in a scratch folder.
+"""Provision an immutable, checksum-pinned Cua v0.73.3 binary in a scratch folder.
 
 Does not install system packages, request OS permissions, or run a daemon.
 Use the returned binary path from CI or an explicit local test runner.
@@ -19,20 +19,20 @@ import time
 from urllib.request import urlopen
 import zipfile
 
-RELEASE = "cua-driver-rs-v0.47.24"
+RELEASE = "cua-driver-rs-v0.73.3"
 BASE = f"https://github.com/trycua/cua/releases/download/{RELEASE}"
 ARTIFACTS = {
     "darwin": (
-        "cua-driver-rs-0.47.24-darwin-universal-binary.tar.gz",
-        "032039c3701727a76458b61a6649f950a9d52ba453da00be741ef00c185a2edd",
+        "cua-driver-rs-0.73.3-darwin-universal-binary.tar.gz",
+        "45deaaa7a121a5f9bc5ff7e5d353f0f379a78baf34512eeea88ccd10b03b08c8",
     ),
     "linux": (
-        "cua-driver-rs-0.47.24-linux-x86_64-binary.tar.gz",
-        "e5333da45b233e8ec93550ec8061fdc9513b23621145def3a3ea22a01c328738",
+        "cua-driver-rs-0.73.3-linux-x86_64-binary.tar.gz",
+        "e0b23d6b9ecb52d45ed609bbd7c0822beb1f6aa353d4a6dd39d2d64b8d20cb29",
     ),
     "win32": (
-        "cua-driver-rs-0.47.24-windows-x86_64-binary.zip",
-        "db7079d8f420ced9f4925b5b8f4b7b34c5573c3592859be7d3029a7259ad7d32",
+        "cua-driver-rs-0.73.3-windows-x86_64-binary.zip",
+        "6a412392a163069975cc11dcce4982c9c068aeb978557e11063a04a95f21c15e",
     ),
 }
 
@@ -124,7 +124,7 @@ def main() -> None:
     extract_single(archive, executable)
     archive.unlink(missing_ok=True)
     print(f"binary={executable}")
-    print(f"version=0.47.24")
+    print(f"version=0.73.3")
     print(f"artifact_sha256={actual}")
 
 

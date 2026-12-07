@@ -4,9 +4,9 @@
     {
       "file": "cua-LICENSE",
       "repository": "trycua/cua",
-      "ref": "cua-driver-rs-v0.47.24",
+      "ref": "cua-driver-rs-v0.73.3",
       "source_path": "LICENSE.md",
-      "source_url": "https://raw.githubusercontent.com/trycua/cua/b168ff39fef15d993ab66facce9b0027ea556dce/LICENSE.md",
+      "source_url": "https://raw.githubusercontent.com/trycua/cua/f59b340e09a48a9bad90ef96ee5fdbe17c4c8c9a/LICENSE.md",
       "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
     },
     {
