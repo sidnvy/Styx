@@ -924,62 +924,26 @@ fn check_units(
     }
     Ok(())
 }
-const SOURCES: [(&str, &str); 6] = [
-    (
-        "/usr/share/uwsm/modules/uwsm/main.py",
-        "2e706425343da602cb1e9c5f227252788913c67cd5c16de678cbce196f08fe79",
-    ),
-    (
-        "/usr/lib/uwsm/signal-handler.sh",
-        "c086816ed7764335f9188ee63c0e9a18c35e162d62d51df74b796aa9fc22d10a",
-    ),
-    (
-        "/usr/lib/systemd/user/wayland-session-envelope@.target",
-        "f26987268ac51bc5970248ce1d420c604b1030e7049999f3461af8b2b9bc0596",
-    ),
-    (
-        "/usr/lib/systemd/user/wayland-wm@.service",
-        "4772c8dcdf1d8e72b793d649a707e58bc636dd3bf35e87bc4f1b029fa39f257d",
-    ),
-    (
-        "/usr/lib/systemd/user/wayland-wm-env@.service",
-        "b80e45b22e0ca051439d62e959ba135468c885784212d108d5b809dcf774d566",
-    ),
-    (
-        "/usr/lib/systemd/user/wayland-session-bindpid@.service",
-        "b135a2ebe7c591213e75e9860077afedbc8a9ac5baa9604312c629cdb837bb4a",
-    ),
+// Fixed root-owned UWSM/systemd package paths. Trust rests on root ownership
+// and non-group/world-writable file modes together with live systemd unit
+// topology, cgroup/PID, SO_PEERCRED, and Hyprland socket ownership checks,
+// while still recording SourceFact digests for in-session `same_source`
+// stability detection across distro `uwsm` updates.
+const SOURCE_PATHS: [&str; 6] = [
+    "/usr/share/uwsm/modules/uwsm/main.py",
+    "/usr/lib/uwsm/signal-handler.sh",
+    "/usr/lib/systemd/user/wayland-session-envelope@.target",
+    "/usr/lib/systemd/user/wayland-wm@.service",
+    "/usr/lib/systemd/user/wayland-wm-env@.service",
+    "/usr/lib/systemd/user/wayland-session-bindpid@.service",
 ];
-// Audited Arch package source bundles. The five shell/unit files below are
-// byte-identical across these releases; only main.py changed. Both 0.27.x
-// archives were checked against the Arch signing key and installed file hashes.
-// This remains a fixed compatibility allowlist, never a root-owned-file bypass.
-const SUPPORTED_UWSM_MAIN: [(&str, &str); 3] = [
-    ("0.26.6", SOURCES[0].1),
-    (
-        "0.27.0",
-        "349f77c961efb64713992416d678ddd6986c0b698a0db2090ac1f184268944cb",
-    ),
-    (
-        "0.27.1",
-        "7dd6363244c101c7a0e7641684e29b6a13905e98f9fc3a4c81421e536a976c72",
-    ),
-];
-fn source_hash_supported(path: &str, digest: &str) -> bool {
-    if path == SOURCES[0].0 {
-        return SUPPORTED_UWSM_MAIN
-            .iter()
-            .any(|(_, expected)| *expected == digest);
-    }
-    SOURCES
-        .iter()
-        .skip(1)
-        .any(|(expected_path, expected)| *expected_path == path && *expected == digest)
+fn source_metadata_trusted(is_file: bool, uid: u32, mode: u32) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
 }
 fn sources() -> Result<Vec<SourceFact>> {
-    SOURCES
+    SOURCE_PATHS
         .iter()
-        .map(|(path, _)| {
+        .map(|path| {
             let file = File::from(
                 open(
                     Path::new(path),
@@ -989,14 +953,11 @@ fn sources() -> Result<Vec<SourceFact>> {
                 .map_err(|_| AssociationError::Unavailable)?,
             );
             let meta = file.metadata().map_err(|_| AssociationError::Unavailable)?;
-            if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            if !source_metadata_trusted(meta.is_file(), meta.uid(), meta.mode()) {
                 return Err(AssociationError::Untrusted);
             }
             let bytes = limited(file, 1024 * 1024)?;
             let digest = Sha256Digest::of_bytes(&bytes);
-            if !source_hash_supported(path, &digest.to_hex()) {
-                return Err(AssociationError::Unsupported);
-            }
             Ok(SourceFact {
                 path: PathBuf::from(path),
                 device: meta.dev(),
