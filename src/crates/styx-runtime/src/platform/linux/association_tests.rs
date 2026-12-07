@@ -323,21 +323,17 @@ fn fresh_source_comparison_preserves_identity_but_not_window_contents() {
 }
 
 #[test]
-fn approved_uwsm_main_updates_do_not_expand_other_source_authority() {
-    for (_, digest) in SUPPORTED_UWSM_MAIN {
-        assert!(source_hash_supported(SOURCES[0].0, digest));
-        for (path, _) in SOURCES.iter().skip(1) {
-            assert!(!source_hash_supported(path, digest));
-        }
-        assert!(!source_hash_supported("/tmp/main.py", digest));
-        let mut changed = digest.to_owned();
-        changed.replace_range(..1, if digest.starts_with('0') { "1" } else { "0" });
-        assert!(!source_hash_supported(SOURCES[0].0, &changed));
+fn uwsm_source_metadata_requires_root_owned_unwritable_regular_file() {
+    for path in SOURCE_PATHS {
+        assert!(path.starts_with("/usr/"), "expected /usr path: {path}");
     }
-    for (path, digest) in SOURCES.iter().skip(1) {
-        assert!(source_hash_supported(path, digest));
-        assert!(!source_hash_supported(SOURCES[0].0, digest));
-    }
+    assert!(source_metadata_trusted(true, 0, 0o100644));
+    assert!(source_metadata_trusted(true, 0, 0o100755));
+    assert!(!source_metadata_trusted(false, 0, 0o040755));
+    assert!(!source_metadata_trusted(true, 1000, 0o100644));
+    assert!(!source_metadata_trusted(true, 0, 0o100664));
+    assert!(!source_metadata_trusted(true, 0, 0o100646));
+    assert!(!source_metadata_trusted(true, 0, 0o100777));
 }
 
 #[test]

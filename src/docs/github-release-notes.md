@@ -8,6 +8,13 @@ computer.
 
 ## Changes
 
+Styx `0.8.24` fixes Linux UWSM/Hyprland desktop association failures after routine distro `uwsm` upgrades (e.g., Arch `uwsm 0.27.3-1`), building on `0.8.23`:
+
+- **Linux UWSM source trust relaxation (`styx-runtime`)**:
+  - Replaced the hardcoded SHA-256 content allowlist for `/usr/share/uwsm/modules/uwsm/main.py`, `/usr/lib/uwsm/signal-handler.sh`, and the `/usr/lib/systemd/user/wayland-*.{service,target}` files with OS-level root-ownership and non-group/world-writable checks (`O_NOFOLLOW`, `is_file`, `uid == 0`, `mode & 0o022 == 0`).
+  - Retains live systemd unit topology, cgroup/PID, `SO_PEERCRED`, Hyprland socket ownership, and in-session `SourceFact` digest stability checks while preventing false `desktop_association_unsupported_launch_form` / red tray `Attention` errors across distro `uwsm` updates.
+- **Previous `0.8.23` baseline**:
+
 Styx `0.8.23` adds a native Linux desktop system tray (`styx tray`) and hardens outbound Host → Gateway connections against silent half-open drops, building on `0.8.22`:
 
 - **Linux desktop system tray (`styx tray`)**:
