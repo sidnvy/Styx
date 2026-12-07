@@ -2027,7 +2027,15 @@ async fn run_inner(
     }
     let cleanup = running.stop().await;
     outcome?;
-    cleanup
+    cleanup?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !foreground
+        && session.answers.role != Role::Gateway
+        && let Ok(bin) = super::install::default_bin()
+    {
+        super::tray_install::install_best_effort(&bin).await;
+    }
+    Ok(())
 }
 
 pub(super) async fn invite(root: Option<PathBuf>) -> Result<()> {
@@ -2251,6 +2259,7 @@ pub(super) async fn uninstall(root: Option<PathBuf>, yes: bool) -> Result<()> {
         println!("Still running for this setup (process ids): {remaining:?}");
         return Err(Failure::unknown("uninstall_processes_remain"));
     }
+    super::tray_install::uninstall_best_effort().await;
     println!("Styx services are removed and no Styx process is running for this setup.");
     println!(
         "Kept on disk: {} (settings and pairing). Delete it yourself only if you will not reuse this setup.",

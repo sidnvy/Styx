@@ -5,6 +5,10 @@
 pub(crate) mod association;
 #[cfg(target_env = "gnu")]
 pub(crate) mod native_service;
+#[cfg(target_env = "gnu")]
+pub mod runtime_status;
+#[cfg(target_env = "gnu")]
+pub mod tray;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};

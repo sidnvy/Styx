@@ -78,6 +78,11 @@ fn cli_guided_setup_status_and_invite_use_explicit_profile_roots() {
         Cli::try_parse_from(["styx", "status", "--state-dir", "/private/host", "--json"]).is_ok()
     );
     assert!(Cli::try_parse_from(["styx", "status", "--native"]).is_err());
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        assert!(Cli::try_parse_from(["styx", "tray"]).is_ok());
+        assert!(Cli::try_parse_from(["styx", "tray", "--root", "/private/root"]).is_ok());
+    }
     assert!(
         Cli::try_parse_from([
             "styx",
