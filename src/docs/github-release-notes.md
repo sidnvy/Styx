@@ -8,6 +8,14 @@ computer.
 
 ## Changes
 
+Styx `0.8.25` turns the Linux desktop client into a complete desktop GUI application with full launcher integration and one-click complete quit, building on `0.8.24`:
+
+- **Complete `Quit Styx` & App Launcher integration (`styx`, `styx-runtime`)**:
+  - Added **`Quit Styx`** to the Linux system tray menu (`styx tray`): stops local Host/Gateway user services through the existing `styx quit` owner path and exits the tray cleanly once stop confirmation succeeds (keeping `Hide Tray (Keep Styx Running)` separate from pausing via `Stop Styx (Pause)`).
+  - Installed an XDG Application Launcher entry (`~/.local/share/applications/styx.desktop` with `Quit Styx` desktop action) and `hicolor` brand icons (`128x128` and `512x512` `styx.png`), removed cleanly on `styx uninstall`.
+  - Synced `styx start` and `styx quit` with `styx-tray.service` in active graphical sessions so launching **Styx** from an app launcher or terminal brings back both services and the tray icon, and quitting stops both.
+- **Previous `0.8.24` baseline**:
+
 Styx `0.8.24` fixes Linux UWSM/Hyprland desktop association failures after routine distro `uwsm` upgrades (e.g., Arch `uwsm 0.27.3-1`), building on `0.8.23`:
 
 - **Linux UWSM source trust relaxation (`styx-runtime`)**:

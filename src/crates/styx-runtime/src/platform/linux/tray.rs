@@ -47,6 +47,7 @@ const MENU_COPY_STATUS: i32 = 7;
 const MENU_OPEN_LOGS: i32 = 8;
 const MENU_SEP_2: i32 = 9;
 const MENU_QUIT_TRAY: i32 = 10;
+const MENU_QUIT_STYX: i32 = 11;
 
 pub type TrayFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -528,8 +529,19 @@ fn build_menu_items(snap: &TraySnapshot) -> Vec<MenuItemSpec> {
         },
         MenuItemSpec {
             id: MENU_QUIT_TRAY,
-            label: "Quit Tray (Keep Styx Running)".into(),
-            enabled: true,
+            label: "Hide Tray (Keep Styx Running)".into(),
+            enabled: snap.busy_action.is_none(),
+            visible: true,
+            separator: false,
+        },
+        MenuItemSpec {
+            id: MENU_QUIT_STYX,
+            label: if snap.busy_action == Some("quitting") {
+                "Quitting Styx…".into()
+            } else {
+                "Quit Styx".into()
+            },
+            enabled: snap.busy_action.is_none(),
             visible: true,
             separator: false,
         },
@@ -673,6 +685,49 @@ impl TrayController {
         }
     }
 
+    async fn quit_styx(&self, conn: Option<&Connection>) {
+        if self
+            .action_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let configured = self.snapshot.read().await.configured;
+        if !configured {
+            self.action_in_flight.store(false, Ordering::Release);
+            self.stop.cancel();
+            return;
+        }
+        {
+            let mut s = self.snapshot.write().await;
+            s.busy_action = Some("quitting");
+        }
+        if let Some(c) = conn {
+            self.emit_all_changed(c).await;
+        }
+        let res = self.backend.set_services_running(false).await;
+        self.action_in_flight.store(false, Ordering::Release);
+        match res {
+            Ok(()) => {
+                self.stop.cancel();
+            }
+            Err(err) => {
+                {
+                    let mut s = self.snapshot.write().await;
+                    s.busy_action = None;
+                    s.detail_reason = Some(err);
+                    s.visual_state = TrayVisualState::Attention;
+                }
+                if let Some(c) = conn {
+                    self.refresh(c).await;
+                    self.emit_all_changed(c).await;
+                }
+                self.refresh_now.notify_one();
+            }
+        }
+    }
+
     fn handle_menu_click(&self, conn: Connection, id: i32) {
         match id {
             MENU_TOGGLE_SERVICE => {
@@ -725,6 +780,12 @@ impl TrayController {
             }
             MENU_QUIT_TRAY => {
                 self.stop.cancel();
+            }
+            MENU_QUIT_STYX => {
+                let ctrl = self.clone();
+                tokio::spawn(async move {
+                    ctrl.quit_styx(Some(&conn)).await;
+                });
             }
             _ => {}
         }
@@ -1323,8 +1384,135 @@ mod tests {
         assert_eq!(toggle.label, "Stop Styx (Pause)");
         assert!(toggle.enabled);
 
-        let quit = items.iter().find(|i| i.id == MENU_QUIT_TRAY).unwrap();
-        assert_eq!(quit.label, "Quit Tray (Keep Styx Running)");
+        let hide_tray = items.iter().find(|i| i.id == MENU_QUIT_TRAY).unwrap();
+        assert_eq!(hide_tray.label, "Hide Tray (Keep Styx Running)");
+        assert!(hide_tray.enabled);
+
+        let quit = items.iter().find(|i| i.id == MENU_QUIT_STYX).unwrap();
+        assert_eq!(quit.label, "Quit Styx");
+        assert!(quit.enabled);
+
+        let mut busy = snap;
+        busy.busy_action = Some("quitting");
+        let busy_items = build_menu_items(&busy);
+        assert!(
+            !busy_items
+                .iter()
+                .find(|i| i.id == MENU_TOGGLE_SERVICE)
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !busy_items
+                .iter()
+                .find(|i| i.id == MENU_QUIT_TRAY)
+                .unwrap()
+                .enabled
+        );
+        let busy_quit = busy_items.iter().find(|i| i.id == MENU_QUIT_STYX).unwrap();
+        assert_eq!(busy_quit.label, "Quitting Styx…");
+        assert!(!busy_quit.enabled);
+    }
+
+    struct MockQuitBackend {
+        root: std::path::PathBuf,
+        result: Result<(), String>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TrayBackend for MockQuitBackend {
+        fn root_path(&self) -> &Path {
+            &self.root
+        }
+        fn observe_status(&self) -> TrayFuture<Result<Value, String>> {
+            Box::pin(async { Ok(json!({"role": "not_configured"})) })
+        }
+        fn set_services_running(&self, start: bool) -> TrayFuture<Result<(), String>> {
+            assert!(!start);
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let res = self.result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    fn test_controller(
+        backend: Arc<MockQuitBackend>,
+        configured: bool,
+    ) -> (TrayController, CancellationToken) {
+        let stop = CancellationToken::new();
+        let snap = TraySnapshot {
+            visual_state: if configured {
+                TrayVisualState::Connected
+            } else {
+                TrayVisualState::Stopped
+            },
+            configured,
+            device_label: "niuda".into(),
+            role: if configured { "join" } else { "not_configured" }.into(),
+            gateway_origin: "https://10.0.38.8:22027".into(),
+            capabilities: vec!["commands"],
+            detail_reason: None,
+            service_running: configured,
+            host_unit: None,
+            gateway_unit: None,
+            busy_action: None,
+        };
+        let ctrl = TrayController {
+            backend,
+            snapshot: Arc::new(RwLock::new(snap)),
+            icons: Arc::new(CachedIcons::build()),
+            revision: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            refresh_now: Arc::new(Notify::new()),
+            stop: stop.clone(),
+            action_in_flight: Arc::new(AtomicBool::new(false)),
+        };
+        (ctrl, stop)
+    }
+
+    #[tokio::test]
+    async fn quit_styx_stops_services_before_cancelling_tray() {
+        let backend = Arc::new(MockQuitBackend {
+            root: std::path::PathBuf::from("/tmp"),
+            result: Ok(()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (ctrl, stop) = test_controller(backend.clone(), true);
+        ctrl.quit_styx(None).await;
+        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+        assert!(stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn quit_styx_keeps_tray_open_with_attention_when_stop_fails() {
+        let backend = Arc::new(MockQuitBackend {
+            root: std::path::PathBuf::from("/tmp"),
+            result: Err("quit_process_exit_unconfirmed".into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (ctrl, stop) = test_controller(backend.clone(), true);
+        ctrl.quit_styx(None).await;
+        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+        assert!(!stop.is_cancelled());
+        let snap = ctrl.snapshot.read().await;
+        assert_eq!(snap.visual_state, TrayVisualState::Attention);
+        assert_eq!(
+            snap.detail_reason.as_deref(),
+            Some("quit_process_exit_unconfirmed")
+        );
+        assert_eq!(snap.busy_action, None);
+    }
+
+    #[tokio::test]
+    async fn quit_styx_when_unconfigured_exits_tray_without_service_stop() {
+        let backend = Arc::new(MockQuitBackend {
+            root: std::path::PathBuf::from("/tmp"),
+            result: Ok(()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (ctrl, stop) = test_controller(backend.clone(), false);
+        ctrl.quit_styx(None).await;
+        assert_eq!(backend.calls.load(Ordering::Acquire), 0);
+        assert!(stop.is_cancelled());
     }
 
     #[test]
