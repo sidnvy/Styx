@@ -1313,14 +1313,31 @@ pub(crate) async fn run(cli: Cli) -> ExitCode {
     use styx_runtime::foreground;
     match cli.command {
         #[cfg(target_os = "linux")]
-        Command::Start { root } => setup_result(lifecycle::run(root, true).await),
+        Command::Start { root } => {
+            let default_root = root.is_none();
+            let result = lifecycle::run(root, true).await;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if default_root
+                && (result.is_ok()
+                    || matches!(&result, Err(err) if err.code == "lifecycle_nothing_set_up"))
+            {
+                tray_install::start_best_effort().await;
+            }
+            setup_result(result)
+        }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         Command::Tray { root } => setup_result(tray::run(root).await),
         Command::Quit { state_dir, json } => {
             #[cfg(target_os = "linux")]
             {
                 let _ = json;
-                setup_result(lifecycle::run(state_dir, false).await)
+                let default_root = state_dir.is_none();
+                let result = lifecycle::run(state_dir, false).await;
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                if default_root && result.is_ok() {
+                    tray_install::stop_best_effort().await;
+                }
+                setup_result(result)
             }
             #[cfg(not(target_os = "linux"))]
             local_app(state_dir, styx_runtime::app_control::Operation::Quit, json).await
