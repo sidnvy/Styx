@@ -10,6 +10,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -53,6 +54,7 @@ class MainActivity : Activity() {
     private var currentLayoutMode = LayoutMode.COMPACT
     private var selectedDisplayId: Int = -1
     private var compactFocusGlass: Boolean = false
+    private var compactUserDismissedGlass: Boolean = false
     private var diagnosticsExpanded: Boolean = false
     private var diagnosticsUserToggled: Boolean = false
 
@@ -142,10 +144,8 @@ class MainActivity : Activity() {
 
     private val runtimeListener: (HostRuntimeState.Snapshot) -> Unit = { snap ->
         cachedPerms = AndroidPlatform.readiness(applicationContext)
-        StyxAccessibilityService.instance?.inspectDisplaysForUi()?.optJSONArray("displays")?.let {
-            cachedDisplays = it
-        }
         renderConsole(snap)
+        refreshPlatformFacts(syncNative = false)
     }
 
     private val periodicDisplayPoll = object : Runnable {
@@ -210,6 +210,7 @@ class MainActivity : Activity() {
             setOnResolvedListener {
                 if (currentLayoutMode == LayoutMode.COMPACT) {
                     compactFocusGlass = false
+                    compactUserDismissedGlass = true
                     applyAdaptiveLayout(force = true)
                 }
             }
@@ -288,6 +289,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (currentLayoutMode == LayoutMode.COMPACT && compactFocusGlass) {
             compactFocusGlass = false
+            compactUserDismissedGlass = true
             applyAdaptiveLayout(force = true)
             renderConsole(HostRuntimeState.snapshot())
             return
@@ -487,6 +489,7 @@ class MainActivity : Activity() {
                     rightPaneHost.visibility = View.VISIBLE
                     glassCanvasView.configureBackAction("Console") {
                         compactFocusGlass = false
+                        compactUserDismissedGlass = true
                         applyAdaptiveLayout(force = true)
                         renderConsole(HostRuntimeState.snapshot())
                     }
@@ -811,6 +814,41 @@ class MainActivity : Activity() {
         return section
     }
 
+    private fun inspectDisplaysDirectly(): JSONArray {
+        val accDisplays = StyxAccessibilityService.instance?.inspectDisplaysForUi()?.optJSONArray("displays")
+        val pkgById = HashMap<Int, String>()
+        if (accDisplays != null) {
+            for (i in 0 until accDisplays.length()) {
+                val obj = accDisplays.optJSONObject(i) ?: continue
+                val id = obj.optInt("display_id", -1)
+                val pkg = obj.optString("package_name", "").takeIf { it.isNotBlank() && it != "null" }
+                if (id >= 0 && pkg != null) pkgById[id] = pkg
+            }
+        }
+        val helperConnected = VDisplayClient.isConnected
+        val managedIds = if (helperConnected) VDisplayClient.listManagedDisplayIds() else emptySet()
+        val snap = HostRuntimeState.snapshot()
+        val dm = getSystemService(DisplayManager::class.java)
+        val result = JSONArray()
+        for (target in dm.displays) {
+            val id = target.displayId
+            val mode = runCatching { target.mode }.getOrNull()
+            val w = mode?.physicalWidth?.takeIf { it > 0 } ?: 1080
+            val h = mode?.physicalHeight?.takeIf { it > 0 } ?: 2340
+            val pkg = pkgById[id] ?: snap.displayActivities[id]?.packageName
+            result.put(
+                JSONObject()
+                    .put("display_id", id)
+                    .put("name", target.name ?: "Display $id")
+                    .put("width", w)
+                    .put("height", h)
+                    .put("managed", id in managedIds)
+                    .put("package_name", pkg ?: JSONObject.NULL)
+            )
+        }
+        return result
+    }
+
     private fun refreshPlatformFacts(syncNative: Boolean) {
         if (refreshBusy) return
         refreshBusy = true
@@ -820,7 +858,7 @@ class MainActivity : Activity() {
                 runCatching { NativeHost.status() }.getOrNull()?.let { HostRuntimeState.onRustStatusJson(it) }
             }
             val perms = AndroidPlatform.readiness(applicationContext)
-            val displays = StyxAccessibilityService.instance?.inspectDisplaysForUi()?.optJSONArray("displays") ?: JSONArray()
+            val displays = inspectDisplaysDirectly()
             runOnUiThread {
                 cachedPaired = paired
                 cachedPerms = perms
@@ -1056,9 +1094,11 @@ class MainActivity : Activity() {
             virtualList.add(VirtualRowInfo(id, name, w, h, pkg, act))
         }
 
-        // Maintain valid selectedDisplayId; auto-pick active virtual display in Expanded List-Detail
-        if (selectedDisplayId > 0 && virtualList.none { it.id == selectedDisplayId }) {
+        // Only drop selectedDisplayId when DisplayManager genuinely reports it gone
+        val dm = getSystemService(DisplayManager::class.java)
+        if (selectedDisplayId > 0 && virtualList.none { it.id == selectedDisplayId } && dm.getDisplay(selectedDisplayId) == null) {
             selectedDisplayId = -1
+            compactUserDismissedGlass = false
             if (compactFocusGlass) {
                 compactFocusGlass = false
                 applyAdaptiveLayout(force = true)
@@ -1068,6 +1108,9 @@ class MainActivity : Activity() {
             selectedDisplayId = snap.activeBackgroundDisplays().firstOrNull()?.displayId
                 ?.takeIf { id -> virtualList.any { it.id == id } }
                 ?: virtualList.first().id
+            if (!compactUserDismissedGlass) {
+                compactFocusGlass = true
+            }
         }
 
         val selectedInfo = virtualList.firstOrNull { it.id == selectedDisplayId }
@@ -1198,9 +1241,8 @@ class MainActivity : Activity() {
             }
         }
         selectedDisplayId = displayId
-        if (currentLayoutMode == LayoutMode.COMPACT) {
-            compactFocusGlass = true
-        }
+        compactUserDismissedGlass = false
+        compactFocusGlass = true
         glassCanvasView.bindDisplay(displayId, name, w, h)
         applyAdaptiveLayout(force = true)
         renderConsole(HostRuntimeState.snapshot())

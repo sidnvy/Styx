@@ -24,6 +24,7 @@ import android.widget.TextView
 import com.styx.host.vdisplay.VDisplayClient
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 import kotlin.math.min
@@ -51,6 +52,7 @@ class VirtualDisplayCanvasView(
 
     @Volatile private var boundDisplayId: Int = -1
     @Volatile private var attachedDisplayId: Int = -1
+    private val attachingDisplayId = AtomicInteger(-1)
     private var boundTitle: String = "Virtual Display"
     private var nativeWidth: Int = 1080
     private var nativeHeight: Int = 2340
@@ -317,6 +319,8 @@ class VirtualDisplayCanvasView(
         val nextW = width.coerceAtLeast(320)
         val nextH = height.coerceAtLeast(480)
         val sizeChanged = nativeWidth != nextW || nativeHeight != nextH
+        val alreadyLive = !changed && liveSurfaceAttached.get() && attachedDisplayId == displayId
+        val alreadyAttaching = !changed && attachingDisplayId.get() == displayId
 
         if (changed) {
             main.removeCallbacks(frameTick)
@@ -333,13 +337,14 @@ class VirtualDisplayCanvasView(
 
         titleView.text = "Display $displayId · $title"
         navRow.visibility = View.VISIBLE
-        emptyStateContainer.visibility = if (liveSurfaceAttached.get() && !changed) View.GONE else View.VISIBLE
-        if (!liveSurfaceAttached.get() || changed) {
+        if (alreadyLive) {
+            emptyStateContainer.visibility = View.GONE
+            subtitleView.text = buildSubtitle("60fps zero-copy live", detailSuffix)
+        } else if (!alreadyAttaching) {
+            emptyStateContainer.visibility = View.VISIBLE
             emptyTitleView.text = "Connecting Display $displayId…"
             emptyDetailView.text = "Mounting zero-copy 60fps surface"
             subtitleView.text = buildSubtitle("Connecting live surface…", detailSuffix)
-        } else {
-            subtitleView.text = buildSubtitle("60fps zero-copy live", detailSuffix)
         }
 
         if (liveSurfaceView.visibility != View.VISIBLE) {
@@ -351,7 +356,7 @@ class VirtualDisplayCanvasView(
             }
             layoutSurfaceToAspect()
         }
-        if (active.get() && surfaceReady && (changed || !liveSurfaceAttached.get())) {
+        if (active.get() && surfaceReady && !alreadyLive && !alreadyAttaching) {
             attachLiveSurface(displayId, liveSurfaceView.holder)
         }
     }
@@ -422,44 +427,56 @@ class VirtualDisplayCanvasView(
     }
 
     private fun attachLiveSurface(targetDisplayId: Int, holder: SurfaceHolder) {
+        if (liveSurfaceAttached.get() && attachedDisplayId == targetDisplayId) return
+        if (!attachingDisplayId.compareAndSet(-1, targetDisplayId)) {
+            if (attachingDisplayId.get() == targetDisplayId) return
+            attachingDisplayId.set(targetDisplayId)
+        }
         val surface = holder.surface
         if (surface == null || !surface.isValid) {
+            attachingDisplayId.compareAndSet(targetDisplayId, -1)
             enableSnapshotFallback(targetDisplayId)
             return
         }
         worker.execute {
-            if (!active.get() || boundDisplayId != targetDisplayId) return@execute
-            if (!VDisplayClient.isManagedDisplay(targetDisplayId)) {
-                main.post { enableSnapshotFallback(targetDisplayId) }
-                return@execute
-            }
-            val res = VDisplayClient.attachSurface(targetDisplayId, surface)
-            if (res.optBoolean("ok", false) && res.optBoolean("attached", false)) {
-                val w = res.optInt("width", nativeWidth).coerceAtLeast(320)
-                val h = res.optInt("height", nativeHeight).coerceAtLeast(480)
-                attachedDisplayId = targetDisplayId
-                liveSurfaceAttached.set(true)
-                main.post {
-                    if (!active.get() || boundDisplayId != targetDisplayId) {
-                        detachCurrentSurfaceAsync()
-                        return@post
-                    }
-                    nativeWidth = w
-                    nativeHeight = h
-                    liveSurfaceView.holder.setFixedSize(w, h)
-                    liveSurfaceView.visibility = View.VISIBLE
-                    screenImage.visibility = View.GONE
-                    emptyStateContainer.visibility = View.GONE
-                    layoutSurfaceToAspect()
-                    subtitleView.text = "${nativeWidth}×${nativeHeight} · 60fps zero-copy live"
+            try {
+                if (!active.get() || boundDisplayId != targetDisplayId) return@execute
+                if (liveSurfaceAttached.get() && attachedDisplayId == targetDisplayId) return@execute
+                if (!VDisplayClient.isManagedDisplay(targetDisplayId)) {
+                    main.post { enableSnapshotFallback(targetDisplayId) }
+                    return@execute
                 }
-            } else {
-                main.post { enableSnapshotFallback(targetDisplayId) }
+                val res = VDisplayClient.attachSurface(targetDisplayId, surface)
+                if (res.optBoolean("ok", false) && res.optBoolean("attached", false)) {
+                    val w = res.optInt("width", nativeWidth).coerceAtLeast(320)
+                    val h = res.optInt("height", nativeHeight).coerceAtLeast(480)
+                    attachedDisplayId = targetDisplayId
+                    liveSurfaceAttached.set(true)
+                    main.post {
+                        if (!active.get() || boundDisplayId != targetDisplayId) {
+                            detachCurrentSurfaceAsync()
+                            return@post
+                        }
+                        nativeWidth = w
+                        nativeHeight = h
+                        liveSurfaceView.holder.setFixedSize(w, h)
+                        liveSurfaceView.visibility = View.VISIBLE
+                        screenImage.visibility = View.GONE
+                        emptyStateContainer.visibility = View.GONE
+                        layoutSurfaceToAspect()
+                        subtitleView.text = "${nativeWidth}×${nativeHeight} · 60fps zero-copy live"
+                    }
+                } else {
+                    main.post { enableSnapshotFallback(targetDisplayId) }
+                }
+            } finally {
+                attachingDisplayId.compareAndSet(targetDisplayId, -1)
             }
         }
     }
 
     private fun detachCurrentSurfaceAsync() {
+        attachingDisplayId.set(-1)
         val idToDetach = attachedDisplayId
         if (liveSurfaceAttached.compareAndSet(true, false) && idToDetach > 0) {
             attachedDisplayId = -1
