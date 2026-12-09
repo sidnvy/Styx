@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Keyboard
@@ -95,6 +96,7 @@ fun VirtualDisplayGlassPane(
     pendingIntervention: HostRuntimeState.Intervention?,
     showBackToConsole: Boolean,
     onBackToConsole: () -> Unit,
+    onDestroyDisplay: (Int) -> Unit,
     onResolveIntervention: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -195,7 +197,11 @@ fun VirtualDisplayGlassPane(
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to Console", modifier = Modifier.size(20.dp))
                         }
                     }
-                    Surface(shape = RoundedCornerShape(999.dp), color = Color(0xC814171F)) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xC814171F),
+                        modifier = Modifier.weight(1f, fill = false),
+                    ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -221,6 +227,23 @@ fun VirtualDisplayGlassPane(
                                 color = Color(0xFFF9FAFB),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (display.managed) {
+                        FilledTonalIconButton(
+                            onClick = { onDestroyDisplay(display.displayId) },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xC814171F),
+                                contentColor = Color(0xFFE5E7EB),
+                            ),
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Close virtual screen",
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }

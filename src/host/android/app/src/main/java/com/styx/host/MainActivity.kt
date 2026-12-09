@@ -375,6 +375,33 @@ class MainActivity : ComponentActivity(), StyxActions {
         refreshPlatformFacts(syncNative = false)
     }
 
+    override fun onDestroyDisplay(displayId: Int) {
+        if (displayId <= 0) return
+        val remaining = uiState.virtualDisplays.filterNot { it.displayId == displayId }
+        val nextSelected = if (uiState.selectedDisplayId == displayId) {
+            remaining.firstOrNull()?.displayId ?: -1
+        } else {
+            uiState.selectedDisplayId
+        }
+        uiState = uiState.copy(
+            virtualDisplays = remaining,
+            selectedDisplayId = nextSelected,
+            compactFocusGlass = if (nextSelected <= 0) false else uiState.compactFocusGlass,
+        )
+        worker.execute {
+            val res = runCatching { VDisplayClient.destroyDisplay(displayId) }.getOrNull()
+            val ok = res?.optBoolean("ok", false) == true
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (ok) "Closed Display $displayId" else "Could not close Display $displayId",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshPlatformFacts(syncNative = false)
+            }
+        }
+    }
+
     override fun onBackFromGlass() {
         compactUserDismissedGlass = true
         uiState = uiState.copy(compactFocusGlass = false)

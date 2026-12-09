@@ -68,6 +68,7 @@ interface StyxActions {
     fun onStopHost()
     fun onReconnectHost()
     fun onSelectDisplay(displayId: Int)
+    fun onDestroyDisplay(displayId: Int)
     fun onBackFromGlass()
     fun onOpenSettings(open: Boolean)
     fun onSetDedicatedRole(dedicated: Boolean)
@@ -156,6 +157,7 @@ fun StyxApp(
                         pendingIntervention = pendingIntervention,
                         showBackToConsole = false,
                         onBackToConsole = actions::onBackFromGlass,
+                        onDestroyDisplay = { actions.onDestroyDisplay(it) },
                         onResolveIntervention = { actions.onResolveIntervention(pendingIntervention?.id) },
                         modifier = Modifier.fillMaxWidth().weight(1f),
                     )
@@ -196,6 +198,7 @@ fun StyxApp(
                         pendingIntervention = pendingIntervention,
                         showBackToConsole = false,
                         onBackToConsole = actions::onBackFromGlass,
+                        onDestroyDisplay = { actions.onDestroyDisplay(it) },
                         onResolveIntervention = { actions.onResolveIntervention(pendingIntervention?.id) },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
@@ -211,6 +214,7 @@ fun StyxApp(
                             pendingIntervention = pendingIntervention,
                             showBackToConsole = true,
                             onBackToConsole = actions::onBackFromGlass,
+                            onDestroyDisplay = { actions.onDestroyDisplay(it) },
                             onResolveIntervention = { actions.onResolveIntervention(pendingIntervention?.id) },
                         )
                     }
