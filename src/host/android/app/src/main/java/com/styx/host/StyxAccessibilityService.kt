@@ -63,6 +63,7 @@ class StyxAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
         HostRuntimeState.notifyPlatformStateChanged()
+        StyxTileService.requestRefresh(this)
         main.post {
             if (pillOverlay == null && instance === this) {
                 pillOverlay = DynamicPillOverlay(this).also { it.attach() }
@@ -146,6 +147,7 @@ class StyxAccessibilityService : AccessibilityService() {
         main.post { overlay?.detach() }
         clearObservation()
         HostRuntimeState.notifyPlatformStateChanged()
+        StyxTileService.requestRefresh(this)
         super.onDestroy()
     }
     fun clearObservation() { observations.clear() }
