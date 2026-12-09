@@ -14,6 +14,8 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.Window
@@ -24,15 +26,17 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.styx.host.vdisplay.VDisplayClient
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 import kotlin.math.min
 
 /**
  * Full-screen interactive virtual display viewer & manual intervention handoff sheet.
- * Streams frames on demand while open (zero background drain when closed) and forwards
- * direct finger taps, swipes, and Android navigation keys into the target virtual display.
+ * Uses zero-copy 60fps SurfaceFlinger direct rendering (VirtualDisplay.setSurface) + real-time
+ * MotionEvent passthrough for Tier 2 managed displays, with automatic snapshot-stream fallback.
  */
 class VirtualDisplayViewerDialog(
     private val activity: Activity,
@@ -43,9 +47,15 @@ class VirtualDisplayViewerDialog(
 ) : Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
 
     private val worker = Executors.newSingleThreadExecutor()
+    private val inputWorker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val captureBusy = AtomicBoolean(false)
+    private val liveSurfaceAttached = AtomicBoolean(false)
+    private val moveFlushScheduled = AtomicBoolean(false)
+    private val pendingMove = AtomicReference<MoveSample?>(null)
+
+    private data class MoveSample(val downTime: Long, val x: Float, val y: Float)
 
     private var nativeWidth = initialWidth.coerceAtLeast(320)
     private var nativeHeight = initialHeight.coerceAtLeast(480)
@@ -55,6 +65,8 @@ class VirtualDisplayViewerDialog(
     private lateinit var interventionBanner: LinearLayout
     private lateinit var interventionReasonView: TextView
     private lateinit var resolveButton: Button
+    private lateinit var stage: FrameLayout
+    private lateinit var liveSurfaceView: SurfaceView
     private lateinit var screenImage: ImageView
     private lateinit var emptyStateView: TextView
 
@@ -63,11 +75,13 @@ class VirtualDisplayViewerDialog(
     private var downDisplayX = 0f
     private var downDisplayY = 0f
     private var downTimeMs = 0L
+    private var streamDownUptimeMs = 0L
     private var trackingTouch = false
+    private var surfaceReady = false
 
     private val frameTick = object : Runnable {
         override fun run() {
-            if (!running.get()) return
+            if (!running.get() || liveSurfaceAttached.get()) return
             requestFrame()
             main.postDelayed(this, 260L)
         }
@@ -112,7 +126,7 @@ class VirtualDisplayViewerDialog(
             ellipsize = TextUtils.TruncateAt.END
         })
         subtitleView = TextView(context).apply {
-            text = "${nativeWidth}×${nativeHeight} · Connecting live preview…"
+            text = "${nativeWidth}×${nativeHeight} · Connecting live surface…"
             textSize = 12.5f
             setTextColor(Color.parseColor("#9CA3AF"))
             maxLines = 1
@@ -151,20 +165,48 @@ class VirtualDisplayViewerDialog(
         ).apply { topMargin = dp(10) })
 
         // Center interactive display viewport
-        val stage = FrameLayout(context).apply {
+        stage = FrameLayout(context).apply {
             background = boxBg(Color.parseColor("#12161F"), Color.parseColor("#242A36"), dp(14))
+        }
+        liveSurfaceView = SurfaceView(context).apply {
+            visibility = View.VISIBLE
+            setOnTouchListener { view, ev -> handleSurfaceTouch(view, ev) }
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    surfaceReady = true
+                    holder.setFixedSize(nativeWidth, nativeHeight)
+                    if (running.get()) {
+                        attachLiveSurface(holder)
+                    }
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    // Aspect ratio is maintained by layoutSurfaceToAspect().
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    surfaceReady = false
+                    detachLiveSurfaceAsync()
+                }
+            })
         }
         screenImage = ImageView(context).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setOnTouchListener { view, ev -> handleCanvasTouch(view, ev) }
+            visibility = View.GONE
+            setOnTouchListener { view, ev -> handleFallbackImageTouch(view, ev) }
         }
         emptyStateView = TextView(context).apply {
-            text = "Loading virtual display stream…"
+            text = "Connecting live display stream…"
             textSize = 13.5f
             setTextColor(Color.parseColor("#9CA3AF"))
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24))
         }
+        stage.addView(liveSurfaceView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            Gravity.CENTER,
+        ))
         stage.addView(screenImage, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -174,6 +216,9 @@ class VirtualDisplayViewerDialog(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
         ))
+        stage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            layoutSurfaceToAspect()
+        }
         root.addView(stage, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
@@ -201,8 +246,16 @@ class VirtualDisplayViewerDialog(
                 if (idx > 0) marginStart = dp(8)
             })
         }
-        val refreshBtn = smallButton("Refresh", Color.parseColor("#181C26"), Color.parseColor("#9CA3AF")) {
-            requestFrame()
+        val refreshBtn = smallButton("Re-sync", Color.parseColor("#181C26"), Color.parseColor("#9CA3AF")) {
+            if (surfaceReady && !liveSurfaceAttached.get()) {
+                attachLiveSurface(liveSurfaceView.holder)
+            } else if (!liveSurfaceAttached.get()) {
+                requestFrame()
+            } else {
+                // Re-apply layout and fixed size if display rotated.
+                liveSurfaceView.holder.setFixedSize(nativeWidth, nativeHeight)
+                layoutSurfaceToAspect()
+            }
         }
         navRow.addView(refreshBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(8) })
         root.addView(navRow)
@@ -234,21 +287,95 @@ class VirtualDisplayViewerDialog(
         super.onStart()
         running.set(true)
         HostRuntimeState.addListener(notifyImmediately = true, stateListener)
-        main.post(frameTick)
+        layoutSurfaceToAspect()
+        if (surfaceReady) {
+            attachLiveSurface(liveSurfaceView.holder)
+        }
     }
 
     override fun onStop() {
         running.set(false)
         main.removeCallbacksAndMessages(null)
         HostRuntimeState.removeListener(stateListener)
+        detachLiveSurfaceAsync()
         super.onStop()
     }
 
     override fun dismiss() {
         running.set(false)
         main.removeCallbacksAndMessages(null)
+        if (liveSurfaceAttached.compareAndSet(true, false)) {
+            runCatching {
+                worker.execute { runCatching { VDisplayClient.detachSurface(displayId) } }
+            }
+        }
         super.dismiss()
-        worker.shutdownNow()
+        worker.shutdown()
+        inputWorker.shutdown()
+    }
+
+    private fun layoutSurfaceToAspect() {
+        val sw = stage.width - stage.paddingLeft - stage.paddingRight
+        val sh = stage.height - stage.paddingTop - stage.paddingBottom
+        if (sw <= 1 || sh <= 1 || nativeWidth <= 0 || nativeHeight <= 0) return
+        val scale = min(sw.toFloat() / nativeWidth.toFloat(), sh.toFloat() / nativeHeight.toFloat())
+        val tw = (nativeWidth * scale).toInt().coerceAtLeast(1)
+        val th = (nativeHeight * scale).toInt().coerceAtLeast(1)
+        val lp = liveSurfaceView.layoutParams as? FrameLayout.LayoutParams
+        if (lp == null || lp.width != tw || lp.height != th) {
+            liveSurfaceView.layoutParams = FrameLayout.LayoutParams(tw, th, Gravity.CENTER)
+        }
+    }
+
+    private fun attachLiveSurface(holder: SurfaceHolder) {
+        val surface = holder.surface
+        if (surface == null || !surface.isValid) {
+            enableSnapshotFallback()
+            return
+        }
+        worker.execute {
+            if (!running.get()) return@execute
+            if (!VDisplayClient.isManagedDisplay(displayId)) {
+                main.post { enableSnapshotFallback() }
+                return@execute
+            }
+            val res = VDisplayClient.attachSurface(displayId, surface)
+            if (res.optBoolean("ok", false) && res.optBoolean("attached", false)) {
+                val w = res.optInt("width", nativeWidth).coerceAtLeast(320)
+                val h = res.optInt("height", nativeHeight).coerceAtLeast(480)
+                liveSurfaceAttached.set(true)
+                main.post {
+                    if (!running.get()) return@post
+                    nativeWidth = w
+                    nativeHeight = h
+                    liveSurfaceView.holder.setFixedSize(w, h)
+                    liveSurfaceView.visibility = View.VISIBLE
+                    screenImage.visibility = View.GONE
+                    emptyStateView.visibility = View.GONE
+                    layoutSurfaceToAspect()
+                    subtitleView.text = "${nativeWidth}×${nativeHeight} · 60fps zero-copy live"
+                }
+            } else {
+                main.post { enableSnapshotFallback() }
+            }
+        }
+    }
+
+    private fun detachLiveSurfaceAsync() {
+        if (liveSurfaceAttached.compareAndSet(true, false)) {
+            runCatching {
+                worker.execute { runCatching { VDisplayClient.detachSurface(displayId) } }
+            }
+        }
+    }
+
+    private fun enableSnapshotFallback() {
+        if (!running.get() || liveSurfaceAttached.get()) return
+        liveSurfaceView.visibility = View.GONE
+        screenImage.visibility = View.VISIBLE
+        subtitleView.text = "${nativeWidth}×${nativeHeight} · Snapshot preview"
+        main.removeCallbacks(frameTick)
+        main.post(frameTick)
     }
 
     private fun renderInterventionState(snap: HostRuntimeState.Snapshot) {
@@ -265,7 +392,7 @@ class VirtualDisplayViewerDialog(
     }
 
     private fun requestFrame() {
-        if (!running.get() || !captureBusy.compareAndSet(false, true)) return
+        if (!running.get() || liveSurfaceAttached.get() || !captureBusy.compareAndSet(false, true)) return
         worker.execute {
             try {
                 val svc = StyxAccessibilityService.instance
@@ -280,7 +407,7 @@ class VirtualDisplayViewerDialog(
                 }
                 val (bmp, size, err) = svc.capturePreviewFrame(displayId, 960)
                 main.post {
-                    if (!running.get()) {
+                    if (!running.get() || liveSurfaceAttached.get()) {
                         bmp?.recycle()
                         return@post
                     }
@@ -293,7 +420,7 @@ class VirtualDisplayViewerDialog(
                         currentBitmap = bmp
                         screenImage.setImageBitmap(bmp)
                         emptyStateView.visibility = View.GONE
-                        subtitleView.text = "${nativeWidth}×${nativeHeight} · Live interactive touch"
+                        subtitleView.text = "${nativeWidth}×${nativeHeight} · Snapshot preview"
                         if (old != null && old !== bmp) old.recycle()
                     } else if (currentBitmap == null) {
                         emptyStateView.text = err ?: "Waiting for display surface…"
@@ -306,7 +433,88 @@ class VirtualDisplayViewerDialog(
         }
     }
 
-    private fun mapTouchToDisplay(view: View, vx: Float, vy: Float, clampOutside: Boolean): Pair<Float, Float>? {
+    private fun mapSurfaceTouch(view: View, vx: Float, vy: Float): Pair<Float, Float>? {
+        val vw = view.width.toFloat()
+        val vh = view.height.toFloat()
+        if (vw <= 1f || vh <= 1f) return null
+        val dx = ((vx / vw) * nativeWidth.toFloat()).coerceIn(0f, (nativeWidth - 1).toFloat())
+        val dy = ((vy / vh) * nativeHeight.toFloat()).coerceIn(0f, (nativeHeight - 1).toFloat())
+        return dx to dy
+    }
+
+    private fun handleSurfaceTouch(view: View, event: MotionEvent): Boolean {
+        val mapped = mapSurfaceTouch(view, event.x, event.y) ?: return false
+        val (dx, dy) = mapped
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                trackingTouch = true
+                streamDownUptimeMs = SystemClock.uptimeMillis()
+                pendingMove.set(null)
+                val downTs = streamDownUptimeMs
+                inputWorker.execute {
+                    VDisplayClient.injectMotionEvent(displayId, downTs, downTs, MotionEvent.ACTION_DOWN, dx, dy)
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!trackingTouch) return false
+                pendingMove.set(MoveSample(streamDownUptimeMs, dx, dy))
+                if (moveFlushScheduled.compareAndSet(false, true)) {
+                    inputWorker.execute {
+                        try {
+                            val sample = pendingMove.getAndSet(null)
+                            if (sample != null) {
+                                VDisplayClient.injectMotionEvent(
+                                    displayId,
+                                    sample.downTime,
+                                    SystemClock.uptimeMillis(),
+                                    MotionEvent.ACTION_MOVE,
+                                    sample.x,
+                                    sample.y,
+                                )
+                            }
+                        } finally {
+                            moveFlushScheduled.set(false)
+                            if (pendingMove.get() != null && moveFlushScheduled.compareAndSet(false, true)) {
+                                inputWorker.execute {
+                                    try {
+                                        val tail = pendingMove.getAndSet(null)
+                                        if (tail != null) {
+                                            VDisplayClient.injectMotionEvent(
+                                                displayId,
+                                                tail.downTime,
+                                                SystemClock.uptimeMillis(),
+                                                MotionEvent.ACTION_MOVE,
+                                                tail.x,
+                                                tail.y,
+                                            )
+                                        }
+                                    } finally {
+                                        moveFlushScheduled.set(false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!trackingTouch) return false
+                trackingTouch = false
+                val action = event.actionMasked
+                val downTs = streamDownUptimeMs
+                pendingMove.set(null)
+                inputWorker.execute {
+                    VDisplayClient.injectMotionEvent(displayId, downTs, SystemClock.uptimeMillis(), action, dx, dy)
+                }
+                return true
+            }
+        }
+        return trackingTouch
+    }
+
+    private fun mapImageTouchToDisplay(view: View, vx: Float, vy: Float, clampOutside: Boolean): Pair<Float, Float>? {
         val vw = view.width.toFloat()
         val vh = view.height.toFloat()
         if (vw <= 1f || vh <= 1f) return null
@@ -323,10 +531,10 @@ class VirtualDisplayViewerDialog(
         return dx to dy
     }
 
-    private fun handleCanvasTouch(view: View, event: MotionEvent): Boolean {
+    private fun handleFallbackImageTouch(view: View, event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val mapped = mapTouchToDisplay(view, event.x, event.y, clampOutside = false) ?: return false
+                val mapped = mapImageTouchToDisplay(view, event.x, event.y, clampOutside = false) ?: return false
                 trackingTouch = true
                 downViewX = event.x
                 downViewY = event.y
@@ -338,7 +546,7 @@ class VirtualDisplayViewerDialog(
             MotionEvent.ACTION_UP -> {
                 if (!trackingTouch) return false
                 trackingTouch = false
-                val end = mapTouchToDisplay(view, event.x, event.y, clampOutside = true) ?: return false
+                val end = mapImageTouchToDisplay(view, event.x, event.y, clampOutside = true) ?: return false
                 val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
                 val movedView = hypot((event.x - downViewX).toDouble(), (event.y - downViewY).toDouble())
                 val isSwipe = movedView >= slop
@@ -351,22 +559,8 @@ class VirtualDisplayViewerDialog(
                 } else {
                     55L
                 }
-                subtitleView.text = if (isSwipe) {
-                    "Sending swipe (${sx.toInt()}, ${sy.toInt()}) → (${ex.toInt()}, ${ey.toInt()})…"
-                } else {
-                    "Sending tap (${sx.toInt()}, ${sy.toInt()})…"
-                }
-                worker.execute {
-                    val ok = StyxAccessibilityService.instance?.injectViewerGesture(displayId, sx, sy, ex, ey, dur) == true
-                    main.post {
-                        if (running.get()) {
-                            subtitleView.text = if (ok) {
-                                "${nativeWidth}×${nativeHeight} · Input delivered"
-                            } else {
-                                "${nativeWidth}×${nativeHeight} · Input unavailable (check vdisplay-helper)"
-                            }
-                        }
-                    }
+                inputWorker.execute {
+                    StyxAccessibilityService.instance?.injectViewerGesture(displayId, sx, sy, ex, ey, dur)
                     main.postDelayed({ requestFrame() }, 90L)
                     main.postDelayed({ requestFrame() }, 280L)
                 }
@@ -381,16 +575,17 @@ class VirtualDisplayViewerDialog(
     }
 
     private fun sendNavKey(label: String, keyCode: Int) {
-        subtitleView.text = "Sending $label…"
-        worker.execute {
+        inputWorker.execute {
             val ok = StyxAccessibilityService.instance?.injectViewerNav(displayId, keyCode) == true
             main.post {
-                if (running.get()) {
+                if (running.get() && !liveSurfaceAttached.get()) {
                     subtitleView.text = if (ok) "${nativeWidth}×${nativeHeight} · Sent $label"
                     else "${nativeWidth}×${nativeHeight} · $label requires Tier 2 vdisplay-helper"
                 }
             }
-            main.postDelayed({ requestFrame() }, 120L)
+            if (!liveSurfaceAttached.get()) {
+                main.postDelayed({ requestFrame() }, 120L)
+            }
         }
     }
 

@@ -13,6 +13,8 @@ object VDisplayProtocol {
     const val EXTRA_VERSION = "version"
     const val PROTOCOL_VERSION = "1"
     const val TX_CALL = IBinder.FIRST_CALL_TRANSACTION
+    const val TX_ATTACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1
+    const val TX_INJECT_MOTION = IBinder.FIRST_CALL_TRANSACTION + 2
     const val MAX_MANAGED_DISPLAYS = 4
 
     val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$")

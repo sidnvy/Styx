@@ -7,6 +7,7 @@ import android.os.Parcel
 import android.os.RemoteException
 import android.os.SharedMemory
 import android.util.Base64
+import android.view.Surface
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -16,6 +17,7 @@ object VDisplayClient {
     private var helperBinder: IBinder? = null
     private var deathRecipient: IBinder.DeathRecipient? = null
     private val appToken = Binder()
+    private val viewerToken = Binder()
 
     val isConnected: Boolean
         get() = synchronized(lock) {
@@ -148,6 +150,104 @@ object VDisplayClient {
             .put("end_y", endY.toDouble())
             .put("duration_ms", durationMs)
         return transact("inject_touch", params).first
+    }
+
+    fun attachSurface(displayId: Int, surface: Surface): JSONObject =
+        transactSurface(displayId, surface)
+
+    fun detachSurface(displayId: Int): JSONObject =
+        transactSurface(displayId, null)
+
+    private fun transactSurface(displayId: Int, surface: Surface?): JSONObject {
+        val target = synchronized(lock) {
+            val current = helperBinder
+            if (current == null || !current.isBinderAlive) {
+                if (current != null) clearLocked(current)
+                null
+            } else {
+                current
+            }
+        } ?: return failure(
+            "vdisplay_helper_unavailable",
+            "Styx vdisplay helper is not connected; start vdisplay-helper.sh via ADB.",
+        )
+
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(VDisplayProtocol.INTERFACE_DESCRIPTOR)
+            data.writeInt(displayId)
+            if (surface != null && surface.isValid) {
+                data.writeInt(1)
+                surface.writeToParcel(data, 0)
+                data.writeStrongBinder(viewerToken)
+            } else {
+                data.writeInt(0)
+            }
+            val ok = target.transact(VDisplayProtocol.TX_ATTACH_SURFACE, data, reply, 0)
+            if (!ok) {
+                synchronized(lock) { clearLocked(target) }
+                failure("vdisplay_helper_unavailable", "Styx vdisplay helper rejected surface transaction.")
+            } else {
+                reply.readException()
+                JSONObject(reply.readString() ?: "{}")
+            }
+        } catch (_: DeadObjectException) {
+            synchronized(lock) { clearLocked(target) }
+            failure("vdisplay_helper_unavailable", "Styx vdisplay helper disconnected.")
+        } catch (error: Exception) {
+            failure("vdisplay_helper_error", "Surface transaction failed: ${error.message ?: error.javaClass.simpleName}.")
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
+
+    fun injectMotionEvent(
+        displayId: Int,
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+    ): Boolean {
+        val target = synchronized(lock) {
+            val current = helperBinder
+            if (current == null || !current.isBinderAlive) {
+                if (current != null) clearLocked(current)
+                null
+            } else {
+                current
+            }
+        } ?: return false
+
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(VDisplayProtocol.INTERFACE_DESCRIPTOR)
+            data.writeInt(displayId)
+            data.writeLong(downTime)
+            data.writeLong(eventTime)
+            data.writeInt(action)
+            data.writeFloat(x)
+            data.writeFloat(y)
+            val ok = target.transact(VDisplayProtocol.TX_INJECT_MOTION, data, reply, 0)
+            if (!ok) {
+                synchronized(lock) { clearLocked(target) }
+                false
+            } else {
+                reply.readException()
+                reply.readInt() != 0
+            }
+        } catch (_: DeadObjectException) {
+            synchronized(lock) { clearLocked(target) }
+            false
+        } catch (_: Exception) {
+            false
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
     }
 
     private fun transact(method: String, params: JSONObject): Pair<JSONObject, ByteArray?> {
