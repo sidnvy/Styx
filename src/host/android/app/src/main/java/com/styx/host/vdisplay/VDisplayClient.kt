@@ -108,10 +108,24 @@ object VDisplayClient {
         return transact("launch_app", params).first
     }
 
-    fun captureDisplay(displayId: Int, maxDimension: Int): JSONObject {
+    fun openUrl(url: String, displayId: Int, packageName: String? = null): JSONObject {
+        val params = JSONObject()
+            .put("url", url)
+            .put("display_id", displayId)
+        if (!packageName.isNullOrBlank()) params.put("package_name", packageName)
+        return transact("open_url", params).first
+    }
+
+    fun stopApp(packageName: String): JSONObject {
+        val params = JSONObject().put("package_name", packageName)
+        return transact("stop_app", params).first
+    }
+
+    fun captureDisplay(displayId: Int, maxDimension: Int, quality: Int = 72): JSONObject {
         val params = JSONObject()
             .put("display_id", displayId)
             .put("max_dimension", maxDimension)
+            .put("quality", quality)
         val (json, bytes) = transact("capture_display", params)
         if (!json.optBoolean("ok", false)) return json
         if (bytes == null || bytes.isEmpty()) {

@@ -1613,7 +1613,7 @@
     },
     {
       "name": "android_launch_app",
-      "description": "Launch an installed Android application by package name (and optional activity class) onto a target display_id (default 0).",
+      "description": "Launch an installed Android application by package name (and optional activity class) onto a target display_id (default 0). Set observe_after: true to return the settled screen tree (and optional/auto screenshot) in the same call.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1642,6 +1642,50 @@
             "type": "boolean",
             "default": false,
             "description": "Whether to clear any existing task stack when launching."
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
@@ -1657,8 +1701,122 @@
       }
     },
     {
+      "name": "android_open_url",
+      "description": "Open a Deep Link / URL (https:// or app scheme such as taobao://, alipays://, etc.) directly on a target Android display_id to jump straight to a deep page without navigating through home/splash screens. Supports observe_after: true.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "Deep link or http(s) URL to open via ACTION_VIEW."
+          },
+          "package_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional package name to pin the ACTION_VIEW intent to a specific app."
+          },
+          "display_id": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Target Android display ID (default 0)."
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "android_stop_app",
+      "description": "Force-stop a stuck or misbehaving Android application by package_name via the Tier 2 vdisplay helper so it can be relaunched cleanly.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "package_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Target Android application package name to force-stop (protected system/host packages are refused)."
+          }
+        },
+        "required": [
+          "package_name"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "android_observe",
-      "description": "Read the selected Android Host screen and permission state. Return an accessibility tree with observation_id and node_id values; optionally return a screenshot directly as MCP image content. Use fresh observations for actions. The Host must have its Android capability and AccessibilityService enabled.",
+      "description": "Read the selected Android Host screen and permission state. Returns a compact, semantically pruned accessibility tree (default compact: true) with observation_id and node_id values; automatically captures a screenshot on sparse hybrid/canvas screens (<5 nodes) unless screenshot is explicitly set.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1682,11 +1840,27 @@
           },
           "max_nodes": {
             "type": "integer",
-            "default": 500
+            "default": 300
           },
           "max_dimension": {
             "type": "integer",
-            "default": 1280
+            "default": 1024
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
           }
         },
         "required": [],
@@ -1701,7 +1875,7 @@
     },
     {
       "name": "android_act",
-      "description": "Perform one Android action using this caller's current observation_id. Node actions require an observed node_id; coordinate actions use the observed screen coordinates. The Host checks permission, lock state and observation freshness. An unknown result must be observed, never automatically replayed.",
+      "description": "Perform one Android action. Static node/coordinate actions require a fresh observation_id; dynamic actions (wait_for, tap_text, set_text_focused, key, sleep) operate live on display_id. Pass observe_after: true to return the updated screen in the same call.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1734,7 +1908,12 @@
                   "swipe",
                   "back",
                   "home",
-                  "recents"
+                  "recents",
+                  "wait_for",
+                  "tap_text",
+                  "set_text_focused",
+                  "key",
+                  "sleep"
                 ]
               },
               "node_id": {
@@ -1742,6 +1921,61 @@
               },
               "text": {
                 "type": "string"
+              },
+              "text_gone": {
+                "type": "string",
+                "description": "For wait_for: wait until this text disappears from the screen."
+              },
+              "exact": {
+                "type": "boolean",
+                "default": false,
+                "description": "For wait_for / tap_text: require exact case-insensitive match."
+              },
+              "optional": {
+                "type": "boolean",
+                "default": false,
+                "description": "For tap_text: succeed with skipped=true instead of failing if the text is not present (useful for dismissing optional popups)."
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 15000,
+                "default": 5000,
+                "description": "For wait_for: max wait time in milliseconds."
+              },
+              "submit": {
+                "type": "boolean",
+                "default": false,
+                "description": "For set_text_focused: press Enter after typing."
+              },
+              "key_code": {
+                "type": "string",
+                "enum": [
+                  "enter",
+                  "del",
+                  "backspace",
+                  "tab",
+                  "space",
+                  "escape",
+                  "esc",
+                  "back",
+                  "home",
+                  "recents"
+                ]
+              },
+              "coord_space": {
+                "type": "string",
+                "enum": [
+                  "pixel",
+                  "normalized"
+                ],
+                "default": "pixel",
+                "description": "For tap/swipe: 'pixel' uses display width x height; 'normalized' uses 0..1000 resolution-independent coordinates."
+              },
+              "confirmed_sensitive": {
+                "type": "boolean",
+                "default": false,
+                "description": "Must remain false unless the user explicitly confirmed a payment/transfer/account-deletion action."
               },
               "x": {
                 "type": "number"
@@ -1763,10 +1997,53 @@
               "type"
             ],
             "additionalProperties": false
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
-          "observation_id",
           "action"
         ],
         "additionalProperties": false
@@ -1780,7 +2057,7 @@
     },
     {
       "name": "android_run_steps",
-      "description": "Execute Android actions sequentially on the selected Host using a fresh observation_id. Stops at the first unsuccessful or uncertain step and reports completed steps. Optional observe_after returns the resulting tree. Do not automatically replay a batch after an unknown result.",
+      "description": "Execute multiple Android actions sequentially in one call (including cross-page dynamic macros: wait_for, tap_text, set_text_focused, key, sleep). Pass observe_after: true (and optional screenshot/auto_screenshot) to return the resulting screen directly.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1815,7 +2092,12 @@
                     "swipe",
                     "back",
                     "home",
-                    "recents"
+                    "recents",
+                    "wait_for",
+                    "tap_text",
+                    "set_text_focused",
+                    "key",
+                    "sleep"
                   ]
                 },
                 "node_id": {
@@ -1823,6 +2105,61 @@
                 },
                 "text": {
                   "type": "string"
+                },
+                "text_gone": {
+                  "type": "string",
+                  "description": "For wait_for: wait until this text disappears from the screen."
+                },
+                "exact": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For wait_for / tap_text: require exact case-insensitive match."
+                },
+                "optional": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For tap_text: succeed with skipped=true instead of failing if the text is not present (useful for dismissing optional popups)."
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "minimum": 200,
+                  "maximum": 15000,
+                  "default": 5000,
+                  "description": "For wait_for: max wait time in milliseconds."
+                },
+                "submit": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For set_text_focused: press Enter after typing."
+                },
+                "key_code": {
+                  "type": "string",
+                  "enum": [
+                    "enter",
+                    "del",
+                    "backspace",
+                    "tab",
+                    "space",
+                    "escape",
+                    "esc",
+                    "back",
+                    "home",
+                    "recents"
+                  ]
+                },
+                "coord_space": {
+                  "type": "string",
+                  "enum": [
+                    "pixel",
+                    "normalized"
+                  ],
+                  "default": "pixel",
+                  "description": "For tap/swipe: 'pixel' uses display width x height; 'normalized' uses 0..1000 resolution-independent coordinates."
+                },
+                "confirmed_sensitive": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Must remain false unless the user explicitly confirmed a payment/transfer/account-deletion action."
                 },
                 "x": {
                   "type": "number"
@@ -1849,11 +2186,50 @@
           },
           "observe_after": {
             "type": "boolean",
-            "default": false
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
-          "observation_id",
           "steps"
         ],
         "additionalProperties": false

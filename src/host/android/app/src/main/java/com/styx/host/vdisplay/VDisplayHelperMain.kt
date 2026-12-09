@@ -82,6 +82,7 @@ object VDisplayHelperMain {
         var attachedSurface: Surface? = null,
         var viewerToken: IBinder? = null,
         var viewerDeathRecipient: IBinder.DeathRecipient? = null,
+        @Volatile var lastActivityElapsedMs: Long = SystemClock.elapsedRealtime(),
     )
 
     private val displays = ConcurrentHashMap<Int, ManagedDisplay>()
@@ -108,6 +109,7 @@ object VDisplayHelperMain {
 
         val binder = HelperBinder()
         val selfToken = Binder()
+        startIdleReaper()
         log("started pid=${Process.myPid()} uid=${Process.myUid()}")
         deliveryLoop(binder, selfToken)
     }
@@ -385,6 +387,8 @@ object VDisplayHelperMain {
                 "create_display" -> createDisplay(params) to null
                 "destroy_display" -> destroyDisplay(params) to null
                 "launch_app" -> launchApp(params) to null
+                "open_url" -> openUrl(params) to null
+                "stop_app" -> stopApp(params) to null
                 "capture_display" -> captureDisplay(params)
                 "inject_key" -> injectKey(params) to null
                 "inject_text" -> injectText(params) to null
@@ -721,12 +725,132 @@ object VDisplayHelperMain {
                 "Failed to launch $component on display $displayId: ${exec.output.trim().take(240)}",
             )
         }
+        touchDisplayActivity(displayId)
         return JSONObject()
             .put("ok", true)
             .put("package_name", pkg)
             .put("component", component)
             .put("display_id", displayId)
             .put("launched", true)
+    }
+
+    private fun touchDisplayActivity(displayId: Int) {
+        displays[displayId]?.lastActivityElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun startIdleReaper() {
+        val idleMinutes = (System.getenv("STYX_VDISPLAY_IDLE_MINUTES")?.toLongOrNull() ?: 30L).coerceIn(0L, 1440L)
+        if (idleMinutes <= 0L) return
+        val idleMs = idleMinutes * 60_000L
+        val t = Thread({
+            while (true) {
+                try {
+                    Thread.sleep(60_000L)
+                    val now = SystemClock.elapsedRealtime()
+                    val toReap = mutableListOf<Int>()
+                    synchronized(displayLock) {
+                        for ((id, managed) in displays) {
+                            val hasViewer = synchronized(managed.surfaceLock) { managed.attachedSurface != null }
+                            if (!hasViewer && (now - managed.lastActivityElapsedMs) >= idleMs) {
+                                toReap.add(id)
+                            }
+                        }
+                        for (id in toReap) {
+                            displays.remove(id)?.let { managed ->
+                                releaseManagedDisplay(managed)
+                                log("auto-destroyed idle virtual display id=$id after ${idleMinutes}m")
+                            }
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    return@Thread
+                } catch (_: Throwable) {
+                }
+            }
+        }, "styx-vdisplay-reaper")
+        t.isDaemon = true
+        t.start()
+    }
+
+    private fun openUrl(params: JSONObject): JSONObject {
+        val rawUrl = params.optString("url", "").trim()
+        if (rawUrl.isEmpty() || rawUrl.length > 2048 || rawUrl.any { it.isISOControl() || it.isWhitespace() }) {
+            return failure("invalid_arguments", "Invalid URL.")
+        }
+        val scheme = rawUrl.substringBefore("://", "").lowercase()
+        val blockedSchemes = setOf("file", "content", "intent", "javascript", "data", "android-app")
+        if (scheme.isEmpty() || scheme in blockedSchemes || !Regex("^[a-z][a-z0-9+.-]{1,31}$").matches(scheme)) {
+            return failure("invalid_arguments", "Unsupported or unsafe URL scheme: $scheme")
+        }
+        val displayId = params.optInt("display_id", Display.DEFAULT_DISPLAY)
+        if (displayId < 0) {
+            return failure("invalid_arguments", "display_id must be nonnegative.")
+        }
+        val dm = shellContext.getSystemService(DisplayManager::class.java)
+        if (dm.getDisplay(displayId) == null) {
+            return failure("display_not_found", "Target Android display $displayId does not exist.")
+        }
+        val pkg = params.optString("package_name", "").trim().ifEmpty { null }
+        if (pkg != null && !VDisplayProtocol.PACKAGE_NAME_REGEX.matches(pkg)) {
+            return failure("invalid_arguments", "Invalid Android package_name.")
+        }
+        val cmd = mutableListOf(
+            "/system/bin/cmd",
+            "activity",
+            "start-activity",
+            "--user",
+            "0",
+            "--display",
+            displayId.toString(),
+            "-W",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            rawUrl,
+            "-f",
+            "0x10000000",
+        )
+        if (pkg != null) {
+            cmd.add("-p")
+            cmd.add(pkg)
+        }
+        val exec = runCommand(cmd, timeoutSec = 10)
+        if (exec.exitCode != 0 || exec.output.contains("Error:", ignoreCase = true) ||
+            exec.output.contains("Exception", ignoreCase = false)
+        ) {
+            return failure(
+                "open_url_failed",
+                "Failed to open URL on display $displayId: ${exec.output.trim().take(240)}",
+            )
+        }
+        touchDisplayActivity(displayId)
+        return JSONObject()
+            .put("ok", true)
+            .put("url", rawUrl)
+            .put("display_id", displayId)
+            .put("opened", true)
+    }
+
+    private fun stopApp(params: JSONObject): JSONObject {
+        val pkg = params.optString("package_name", "").trim()
+        if (!VDisplayProtocol.PACKAGE_NAME_REGEX.matches(pkg)) {
+            return failure("invalid_arguments", "Invalid Android package_name.")
+        }
+        val protectedPkgs = setOf("com.styx.host", "com.android.systemui", "android", "com.android.settings")
+        if (pkg in protectedPkgs) {
+            return failure("protected_package", "Cannot force-stop protected package $pkg.")
+        }
+        val exec = runCommand(
+            listOf("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg),
+            timeoutSec = 8,
+        )
+        if (exec.exitCode != 0) {
+            return failure("stop_app_failed", "Failed to stop $pkg: ${exec.output.trim().take(200)}")
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("package_name", pkg)
+            .put("stopped", true)
     }
 
     private fun resolveLauncherComponent(pkg: String): String? {
@@ -761,9 +885,11 @@ object VDisplayHelperMain {
 
     private fun captureDisplay(params: JSONObject): Pair<JSONObject, ByteArray?> {
         val displayId = params.optInt("display_id", -1)
-        val maxDimension = params.optInt("max_dimension", 1280).coerceIn(128, 4096)
+        val maxDimension = params.optInt("max_dimension", 1024).coerceIn(128, 4096)
+        val quality = params.optInt("quality", 72).coerceIn(35, 95)
         val managed = displays[displayId]
             ?: return failure("display_not_found", "Display $displayId is not a Styx-managed virtual display.") to null
+        managed.lastActivityElapsedMs = SystemClock.elapsedRealtime()
 
         var copy: Bitmap? = null
         val hadLiveSurface = synchronized(managed.surfaceLock) {
@@ -777,7 +903,13 @@ object VDisplayHelperMain {
         }
         try {
             val seqBefore = synchronized(managed.frameLock) { managed.frameSeq }
-            val deadline = SystemClock.elapsedRealtime() + if (hadLiveSurface) 220L else 350L
+            val hasPrior = synchronized(managed.frameLock) { managed.latestImage != null }
+            val waitBudget = when {
+                hadLiveSurface && hasPrior -> 110L
+                hadLiveSurface -> 220L
+                else -> 320L
+            }
+            val deadline = SystemClock.elapsedRealtime() + waitBudget
             synchronized(managed.frameLock) {
                 while (managed.latestImage == null || (hadLiveSurface && managed.frameSeq == seqBefore)) {
                     val remaining = deadline - SystemClock.elapsedRealtime()
@@ -813,7 +945,7 @@ object VDisplayHelperMain {
             }
             try {
                 val bytes = ByteArrayOutputStream().also {
-                    output.compress(Bitmap.CompressFormat.JPEG, 80, it)
+                    output.compress(Bitmap.CompressFormat.JPEG, quality, it)
                 }.toByteArray()
                 val header = JSONObject()
                     .put("ok", true)
@@ -854,6 +986,7 @@ object VDisplayHelperMain {
         if (displayId < 0) {
             return failure("invalid_arguments", "display_id must be nonnegative.")
         }
+        touchDisplayActivity(displayId)
         if (text.isEmpty() || text.length > 512) {
             return failure("invalid_arguments", "text must be 1..512 characters.")
         }
@@ -900,6 +1033,7 @@ object VDisplayHelperMain {
         if (keyCode !in VDisplayProtocol.ALLOWED_NAV_KEYCODES) {
             return failure("unsupported_action", "Key code $keyCode is not an allowed navigation key.")
         }
+        touchDisplayActivity(displayId)
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(
             now,
@@ -941,6 +1075,7 @@ object VDisplayHelperMain {
         if (displayId < 0) {
             return failure("invalid_arguments", "display_id must be nonnegative.")
         }
+        touchDisplayActivity(displayId)
         val x = params.optDouble("x", Double.NaN).toFloat()
         val y = params.optDouble("y", Double.NaN).toFloat()
         val endX = params.optDouble("end_x", x.toDouble()).toFloat()

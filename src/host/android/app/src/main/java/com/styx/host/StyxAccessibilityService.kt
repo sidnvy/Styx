@@ -111,16 +111,17 @@ class StyxAccessibilityService : AccessibilityService() {
 
     // Actions acknowledge dispatch, not that the next Activity or view is ready.
     // Wait for real Accessibility changes and a short quiet interval, never replay input.
-    private fun awaitScreenUpdate(displayId: Int, afterSequence: Long) {
+    private fun awaitScreenUpdate(displayId: Int, afterSequence: Long, maxWaitMs: Long = 700L) {
+        val bounded = maxWaitMs.coerceIn(80L, 4000L)
         val state = eventState(displayId)
-        val deadline = SystemClock.elapsedRealtime() + 900L
+        val deadline = SystemClock.elapsedRealtime() + bounded
         synchronized(state.lock) {
             while (true) {
                 val now = SystemClock.elapsedRealtime()
                 val remaining = deadline - now
                 if (remaining <= 0) return
                 val seenChange = state.sequence > afterSequence
-                val quietRemaining = state.lastEventAt + 90L - now
+                val quietRemaining = state.lastEventAt + 80L - now
                 if (seenChange && quietRemaining <= 0) return
                 val waitMs = if (seenChange) minOf(remaining, quietRemaining) else remaining
                 try {
@@ -208,10 +209,11 @@ class StyxAccessibilityService : AccessibilityService() {
             "android_list_displays" -> listDisplays()
             "android_create_display" -> createDisplay(params)
             "android_destroy_display" -> destroyDisplay(params)
-            "android_launch_app" -> launchApp(params)
+            "android_launch_app" -> launchApp(caller, params)
+            "android_open_url" -> openUrl(caller, params)
+            "android_stop_app" -> stopApp(params)
             "android_observe" -> observe(caller, params)
-            "android_act" -> act(caller, params.getString("observation_id"), params.getJSONObject("action"),
-                if (params.has("display_id")) params.getInt("display_id") else null)
+            "android_act" -> executeAct(caller, params)
             "android_run_steps" -> runSteps(caller, params)
             else -> fail("unsupported_method", "Unknown Android operation.")
         }
@@ -276,7 +278,7 @@ class StyxAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun launchApp(params: JSONObject): JSONObject {
+    private fun launchApp(caller: String, params: JSONObject): JSONObject {
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked)
             return fail("device_locked", "Unlock the phone before launching apps.")
         val pkg = params.optString("package_name", "")
@@ -291,6 +293,7 @@ class StyxAccessibilityService : AccessibilityService() {
         }
         val activity = if (params.has("activity")) params.optString("activity").takeIf { it.isNotBlank() } else null
         val clearTask = params.optBoolean("clear_task", false)
+        val settleMs = params.optLong("settle_ms", 800L)
         val state = eventState(displayId)
         val seq = synchronized(state.lock) { state.sequence }
         val result = if (VDisplayClient.isConnected) {
@@ -320,9 +323,96 @@ class StyxAccessibilityService : AccessibilityService() {
         }
         if (result.optBoolean("ok", false)) {
             HostRuntimeState.recordAgentActivity(displayId, pkg, "Launch ${pkg.substringAfterLast('.')}")
-            awaitScreenUpdate(displayId, seq)
+            awaitScreenUpdate(displayId, seq, settleMs)
+            if (params.optBoolean("observe_after", false)) {
+                attachPostObservation(caller, displayId, params, result)
+            }
         }
         return result
+    }
+
+    private fun openUrl(caller: String, params: JSONObject): JSONObject {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+            return fail("device_locked", "Unlock the phone before opening URLs.")
+        val rawUrl = params.optString("url", "").trim()
+        if (rawUrl.isEmpty() || rawUrl.length > 2048 || rawUrl.any { it.isISOControl() || it.isWhitespace() }) {
+            return fail("invalid_arguments", "Valid url is required.")
+        }
+        val scheme = rawUrl.substringBefore("://", "").lowercase()
+        val blockedSchemes = setOf("file", "content", "intent", "javascript", "data", "android-app")
+        if (scheme.isEmpty() || scheme in blockedSchemes || !Regex("^[a-z][a-z0-9+.-]{1,31}$").matches(scheme)) {
+            return fail("invalid_arguments", "Unsupported or unsafe URL scheme.")
+        }
+        val displayId = params.optInt("display_id", Display.DEFAULT_DISPLAY)
+        if (displayId < 0) return fail("invalid_arguments", "display_id must be nonnegative.")
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            HostRuntimeState.checkMainScreenMutationGate()?.let { (code, msg) -> return fail(code, msg) }
+        }
+        if (display(displayId) == null) {
+            return fail("display_not_found", "The selected Android display no longer exists.")
+        }
+        val pkg = params.optString("package_name", "").trim().ifEmpty { null }
+        val settleMs = params.optLong("settle_ms", 800L)
+        val state = eventState(displayId)
+        val seq = synchronized(state.lock) { state.sequence }
+        val result = if (VDisplayClient.isConnected) {
+            VDisplayClient.openUrl(rawUrl, displayId, pkg)
+        } else {
+            val viewIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(rawUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (pkg != null) setPackage(pkg)
+            }
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+            try {
+                startActivity(viewIntent, options)
+                ok().put("url", rawUrl).put("display_id", displayId).put("opened", true)
+            } catch (error: SecurityException) {
+                fail("vdisplay_helper_unavailable", "Opening URLs on secondary displays requires Styx vdisplay helper.")
+            } catch (error: Exception) {
+                fail("open_url_failed", "Android could not open URL on display $displayId.")
+            }
+        }
+        if (result.optBoolean("ok", false)) {
+            HostRuntimeState.recordAgentActivity(displayId, pkg, "Open ${scheme}:// link")
+            awaitScreenUpdate(displayId, seq, settleMs)
+            if (params.optBoolean("observe_after", false)) {
+                attachPostObservation(caller, displayId, params, result)
+            }
+        }
+        return result
+    }
+
+    private fun stopApp(params: JSONObject): JSONObject {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+            return fail("device_locked", "Unlock the phone before stopping apps.")
+        val pkg = params.optString("package_name", "").trim()
+        if (pkg.isBlank()) return fail("invalid_arguments", "package_name is required.")
+        if (!VDisplayClient.isConnected) {
+            return fail("vdisplay_helper_unavailable", "Stopping apps requires Styx vdisplay helper.")
+        }
+        val result = VDisplayClient.stopApp(pkg)
+        if (result.optBoolean("ok", false)) {
+            observations.entries.removeIf { it.value.packageName == pkg }
+            HostRuntimeState.recordAgentActivity(Display.DEFAULT_DISPLAY, pkg, "Stop ${pkg.substringAfterLast('.')}")
+        }
+        return result
+    }
+
+    private fun attachPostObservation(caller: String, displayId: Int, params: JSONObject, targetResponse: JSONObject) {
+        val obsParams = JSONObject().put("display_id", displayId)
+        if (params.has("screenshot")) obsParams.put("screenshot", params.optBoolean("screenshot", false))
+        if (params.has("auto_screenshot")) obsParams.put("auto_screenshot", params.optBoolean("auto_screenshot", true))
+        if (params.has("include_tree")) obsParams.put("include_tree", params.optBoolean("include_tree", true))
+        if (params.has("compact")) obsParams.put("compact", params.optBoolean("compact", true))
+        if (params.has("max_nodes")) obsParams.put("max_nodes", params.optInt("max_nodes", 300))
+        if (params.has("max_dimension")) obsParams.put("max_dimension", params.optInt("max_dimension", 1024))
+        if (params.has("quality")) obsParams.put("quality", params.optInt("quality", 72))
+        val obs = observe(caller, obsParams)
+        targetResponse.put("observation", obs)
+        // Promote nested screenshot to top level as well so existing MCP image extractors pick it up effortlessly.
+        if (obs.has("screenshot") && !targetResponse.has("screenshot")) {
+            targetResponse.put("screenshot", obs.remove("screenshot"))
+        }
     }
 
     private fun observe(caller: String, params: JSONObject): JSONObject {
@@ -336,8 +426,10 @@ class StyxAccessibilityService : AccessibilityService() {
         if (displayId < 0) return fail("invalid_arguments", "display_id must be nonnegative.")
         val targetDisplay = display(displayId)
             ?: return fail("display_not_found", "The selected Android display no longer exists.")
-        val maxNodes = params.optInt("max_nodes", 500)
-        val maxDimension = params.optInt("max_dimension", 1280)
+        val compact = params.optBoolean("compact", true)
+        val maxNodes = params.optInt("max_nodes", if (compact) 300 else 500)
+        val maxDimension = params.optInt("max_dimension", 1024)
+        val quality = params.optInt("quality", 72).coerceIn(35, 95)
         if (maxNodes < 1 || maxDimension < 1) return fail("invalid_arguments", "max_nodes and max_dimension must be positive.")
         // Content-change events can arrive after an action returns. Fetch this observation
         // from current views instead of reusing the previous tree's cached nodes.
@@ -352,29 +444,69 @@ class StyxAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, List<Int>>>()
         queue.add(root to emptyList())
         var truncated = false
+        var rawVisited = 0
+        var prunedCount = 0
+        val maxVisitBudget = (maxNodes * 8).coerceIn(1000, 4000)
         val windowId = root.windowId
         val packageName = root.packageName?.toString()
         while (queue.isNotEmpty()) {
             val (node, path) = queue.removeFirst()
             try {
-                if (targets.size >= maxNodes) { truncated = true; continue }
+                if (targets.size >= maxNodes || rawVisited >= maxVisitBudget) { truncated = true; continue }
                 if (refreshNodes && !node.refresh()) continue
+                rawVisited++
                 val bounds = Rect().also { node.getBoundsInScreen(it) }
-                val nodeId = "n${targets.size}"
-                val text = if (node.isPassword) null else node.text?.toString()
-                val description = if (node.isPassword) null else node.contentDescription?.toString()
-                targets[nodeId] = Target(path, node.viewIdResourceName, node.className?.toString(), text, description, AccessibilityNodeInfo(node))
-                nodes.put(JSONObject()
-                    .put("node_id", nodeId)
-                    .put("view_id", node.viewIdResourceName ?: JSONObject.NULL)
-                    .put("class_name", node.className?.toString() ?: JSONObject.NULL)
-                    .put("text", text ?: JSONObject.NULL)
-                    .put("description", description ?: JSONObject.NULL)
-                    .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
-                    .put("clickable", node.isClickable).put("long_clickable", node.isLongClickable)
-                    .put("editable", node.isEditable).put("scrollable", node.isScrollable)
-                    .put("enabled", node.isEnabled).put("visible", node.isVisibleToUser)
-                    .put("focused", node.isFocused).put("password", node.isPassword))
+                val text = if (node.isPassword) null else node.text?.toString()?.takeIf { it.isNotBlank() }
+                val description = if (node.isPassword) null else node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+                val viewId = node.viewIdResourceName?.takeIf { it.isNotBlank() }
+                val cls = node.className?.toString()
+                val interactive = node.isClickable || node.isLongClickable || node.isEditable || node.isScrollable || node.isFocused || node.isPassword
+                val hasContent = text != null || description != null
+                val hasArea = bounds.width() > 0 && bounds.height() > 0
+                val emitNode = if (!compact) {
+                    true
+                } else {
+                    node.isVisibleToUser && hasArea && (interactive || hasContent)
+                }
+
+                if (emitNode) {
+                    val nodeId = "n${targets.size}"
+                    val rawText = if (node.isPassword) null else node.text?.toString()
+                    val rawDesc = if (node.isPassword) null else node.contentDescription?.toString()
+                    targets[nodeId] = Target(path, node.viewIdResourceName, cls, rawText, rawDesc, AccessibilityNodeInfo(node))
+                    if (compact) {
+                        val obj = JSONObject()
+                            .put("node_id", nodeId)
+                            .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+                        val shortClass = cls?.removePrefix("android.widget.")?.removePrefix("android.view.")
+                        if (!shortClass.isNullOrBlank()) obj.put("class_name", shortClass)
+                        if (viewId != null) obj.put("view_id", viewId.substringAfter(":id/", viewId))
+                        if (text != null) obj.put("text", text)
+                        if (description != null) obj.put("description", description)
+                        if (node.isClickable) obj.put("clickable", true)
+                        if (node.isLongClickable) obj.put("long_clickable", true)
+                        if (node.isEditable) obj.put("editable", true)
+                        if (node.isScrollable) obj.put("scrollable", true)
+                        if (!node.isEnabled) obj.put("enabled", false)
+                        if (node.isFocused) obj.put("focused", true)
+                        if (node.isPassword) obj.put("password", true)
+                        nodes.put(obj)
+                    } else {
+                        nodes.put(JSONObject()
+                            .put("node_id", nodeId)
+                            .put("view_id", node.viewIdResourceName ?: JSONObject.NULL)
+                            .put("class_name", cls ?: JSONObject.NULL)
+                            .put("text", rawText ?: JSONObject.NULL)
+                            .put("description", rawDesc ?: JSONObject.NULL)
+                            .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
+                            .put("clickable", node.isClickable).put("long_clickable", node.isLongClickable)
+                            .put("editable", node.isEditable).put("scrollable", node.isScrollable)
+                            .put("enabled", node.isEnabled).put("visible", node.isVisibleToUser)
+                            .put("focused", node.isFocused).put("password", node.isPassword))
+                    }
+                } else {
+                    prunedCount++
+                }
                 for (index in 0 until node.childCount) {
                     node.getChild(index)?.let { queue.add(it to (path + index)) }
                 }
@@ -385,23 +517,256 @@ class StyxAccessibilityService : AccessibilityService() {
         if (displayId > 0) {
             HostRuntimeState.recordAgentActivity(displayId, packageName, "Observe screen", logToFeed = false)
         }
+        val includeTree = params.optBoolean("include_tree", true)
+        val explicitScreenshot = if (params.has("screenshot")) params.optBoolean("screenshot", false) else null
+        val autoScreenshot = params.optBoolean("auto_screenshot", true)
+        val autoTriggered = explicitScreenshot == null && includeTree && autoScreenshot && targets.size < 5
+        val shouldScreenshot = explicitScreenshot ?: autoTriggered
+
         val result = ok().put("observation_id", id).put("display_id", displayId).put("package_name", packageName ?: JSONObject.NULL)
             .put("window_id", windowId).put("permission_state", readiness)
             .put("display", JSONObject().put("width", size.x).put("height", size.y)
                 .put("density", metrics.density))
+            .put("compact", compact)
+            .put("node_count", targets.size)
+            .put("pruned_count", prunedCount)
             .put("truncated", truncated)
-        if (params.optBoolean("include_tree", true)) result.put("nodes", nodes)
-        if (params.optBoolean("screenshot", false)) {
+        if (autoTriggered) result.put("auto_screenshot_triggered", true)
+        if (includeTree) result.put("nodes", nodes)
+        if (shouldScreenshot) {
             val helperCapture = if (VDisplayClient.isManagedDisplay(displayId)) {
-                VDisplayClient.captureDisplay(displayId, maxDimension).takeIf { it.optBoolean("ok", false) }
+                VDisplayClient.captureDisplay(displayId, maxDimension, quality).takeIf { it.optBoolean("ok", false) }
             } else {
                 null
             }
-            val capture = helperCapture ?: screenshot(displayId, maxDimension)
+            val capture = helperCapture ?: screenshot(displayId, maxDimension, quality)
             if (capture.optBoolean("ok", false)) result.put("screenshot", capture.getJSONObject("screenshot"))
             else result.put("screenshot_error", capture.getJSONObject("error"))
         }
         return result.put("duration_ms", SystemClock.elapsedRealtime() - started)
+    }
+
+    private fun executeAct(caller: String, params: JSONObject): JSONObject {
+        val action = params.getJSONObject("action")
+        val obsId = params.optString("observation_id", "").takeIf { it.isNotBlank() }
+        val reqDisplayId = if (params.has("display_id")) params.getInt("display_id") else null
+        val resolvedDisplayId = reqDisplayId
+            ?: obsId?.let { observation(caller, it)?.displayId }
+            ?: Display.DEFAULT_DISPLAY
+        val observeAfter = params.optBoolean("observe_after", false)
+        val settleMs = params.optLong("settle_ms", 700L)
+        val displayEvents = eventState(resolvedDisplayId)
+        val seqBefore = synchronized(displayEvents.lock) { displayEvents.sequence }
+
+        val outcome = if (isDynamicActionType(action.optString("type", ""))) {
+            dynamicAct(caller, resolvedDisplayId, obsId, action)
+        } else {
+            if (obsId == null) return fail("invalid_arguments", "observation_id is required for this action.")
+            act(caller, obsId, action, reqDisplayId)
+        }
+
+        if (outcome.optBoolean("ok", false) && observeAfter) {
+            if (action.optString("type") !in setOf("wait_for", "sleep")) {
+                awaitScreenUpdate(resolvedDisplayId, seqBefore, settleMs)
+            }
+            attachPostObservation(caller, resolvedDisplayId, params, outcome)
+        }
+        return outcome
+    }
+
+    private fun isDynamicActionType(type: String): Boolean =
+        type in setOf("wait_for", "tap_text", "set_text_focused", "key", "sleep")
+
+    private fun checkSensitiveGuard(displayId: Int, pkg: String?, label: String?, action: JSONObject): JSONObject? {
+        if (action.optBoolean("confirmed_sensitive", false)) return null
+        val text = label?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val matched = SENSITIVE_CONFIRM_PATTERNS.firstOrNull { text.contains(it, ignoreCase = true) } ?: return null
+        val reason = "Confirm sensitive action \"$text\""
+        runCatching { HostRuntimeState.requestIntervention(displayId, reason, pkg, 0) }
+        return fail(
+            "sensitive_action_requires_confirmation",
+            "Blocked high-risk action \"$text\" (matched \"$matched\") to protect against unintended payments/changes. Ask the user to confirm in the Glass Window or re-issue after explicit user approval.",
+        ).put("matched_keyword", matched).put("target_label", text)
+    }
+
+    private fun dynamicAct(caller: String, displayId: Int, observationId: String?, action: JSONObject): JSONObject {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+            return fail("device_locked", "Unlock the phone before controlling its apps.")
+        if (displayId < 0) return fail("invalid_arguments", "display_id must be nonnegative.")
+        if (displayId == Display.DEFAULT_DISPLAY && action.optString("type") !in setOf("wait_for", "sleep")) {
+            HostRuntimeState.checkMainScreenMutationGate()?.let { (code, msg) -> return fail(code, msg) }
+        }
+        if (display(displayId) == null) {
+            return fail("display_not_found", "The selected Android display no longer exists.")
+        }
+        return when (val type = action.getString("type")) {
+            "sleep" -> {
+                val dur = action.optLong("duration_ms", 400L).coerceIn(10L, 3000L)
+                Thread.sleep(dur)
+                ok().put("performed", true).put("slept_ms", dur)
+            }
+            "wait_for" -> waitForTextOnDisplay(displayId, action)
+            "tap_text" -> tapTextOnDisplay(displayId, action)
+            "set_text_focused" -> {
+                val text = action.optString("text", "")
+                val submit = action.optBoolean("submit", false)
+                val applied = injectViewerText(displayId, text, submit)
+                if (applied) {
+                    HostRuntimeState.recordAgentActivity(displayId, null, "Type text")
+                    ok().put("performed", true)
+                } else {
+                    fail("action_not_performed", "No focused editable field found on display $displayId.")
+                }
+            }
+            "key" -> {
+                val codeName = action.optString("key_code", "").lowercase().trim()
+                val keyCode = when (codeName) {
+                    "enter" -> KeyEvent.KEYCODE_ENTER
+                    "del", "backspace" -> KeyEvent.KEYCODE_DEL
+                    "tab" -> KeyEvent.KEYCODE_TAB
+                    "space" -> KeyEvent.KEYCODE_SPACE
+                    "escape", "esc" -> KeyEvent.KEYCODE_ESCAPE
+                    "back" -> KeyEvent.KEYCODE_BACK
+                    "home" -> KeyEvent.KEYCODE_HOME
+                    "recents" -> KeyEvent.KEYCODE_APP_SWITCH
+                    else -> return fail("invalid_arguments", "Unsupported key_code: $codeName")
+                }
+                val performed = injectViewerNav(displayId, keyCode)
+                if (performed) {
+                    HostRuntimeState.recordAgentActivity(displayId, null, "Key $codeName")
+                    ok().put("performed", true)
+                } else {
+                    fail("action_not_performed", "Could not inject key $codeName on display $displayId.")
+                }
+            }
+            else -> fail("unsupported_action", "Unknown dynamic action: $type")
+        }
+    }
+
+    private fun waitForTextOnDisplay(displayId: Int, action: JSONObject): JSONObject {
+        val wantText = action.optString("text", "").takeIf { it.isNotBlank() }
+        val goneText = action.optString("text_gone", "").takeIf { it.isNotBlank() }
+        if (wantText == null && goneText == null) {
+            return fail("invalid_arguments", "wait_for requires text or text_gone.")
+        }
+        val timeoutMs = action.optLong("timeout_ms", 5000L).coerceIn(200L, 15_000L)
+        val exact = action.optBoolean("exact", false)
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (true) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) clearCache()
+            val root = rootOnDisplay(displayId)
+            val matched = if (root != null) {
+                try {
+                    val foundWant = wantText == null || findVisibleNodeByText(root, wantText, exact)?.also { it.recycle() } != null
+                    val foundGone = goneText != null && findVisibleNodeByText(root, goneText, exact)?.also { it.recycle() } != null
+                    foundWant && !foundGone
+                } finally { root.recycle() }
+            } else {
+                wantText == null
+            }
+            if (matched) return ok().put("matched", true)
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                return fail("wait_timeout", "Timed out after ${timeoutMs}ms waiting for condition on display $displayId.")
+            }
+            Thread.sleep(180L)
+        }
+    }
+
+    private fun tapTextOnDisplay(displayId: Int, action: JSONObject): JSONObject {
+        val query = action.optString("text", "").trim()
+        if (query.isEmpty()) return fail("invalid_arguments", "tap_text requires non-empty text.")
+        val exact = action.optBoolean("exact", false)
+        val optional = action.optBoolean("optional", false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) clearCache()
+        val root = rootOnDisplay(displayId)
+            ?: return if (optional) ok().put("performed", false).put("skipped", true)
+                else fail("no_active_window", "No accessible app window on display $displayId.")
+        try {
+            val pkg = root.packageName?.toString()
+            val match = findVisibleNodeByText(root, query, exact)
+            if (match == null) {
+                return if (optional) ok().put("performed", false).put("skipped", true)
+                else fail("node_not_found", "No visible element matching \"$query\" found on display $displayId.")
+            }
+            try {
+                val label = match.text?.toString()?.takeIf { it.isNotBlank() }
+                    ?: match.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+                    ?: query
+                checkSensitiveGuard(displayId, pkg, label, action)?.let { return it }
+
+                // Prefer clickable node or clickable ancestor; fallback to coordinate tap at bounds center (Weex2/Flutter fix!).
+                var clickableNode: AccessibilityNodeInfo? = if (match.isClickable && match.isEnabled) {
+                    AccessibilityNodeInfo.obtain(match)
+                } else {
+                    findClickableAncestor(match)
+                }
+                if (clickableNode != null) {
+                    try {
+                        if (clickableNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            HostRuntimeState.recordAgentActivity(displayId, pkg, "Tap \"${label.take(22)}\"")
+                            return ok().put("performed", true).put("method", "node_click").put("matched_text", label)
+                        }
+                    } finally { clickableNode.recycle() }
+                }
+                val bounds = Rect().also { match.getBoundsInScreen(it) }
+                if (bounds.width() <= 0 || bounds.height() <= 0) {
+                    return fail("node_not_ready", "Matched element \"$label\" has empty bounds.")
+                }
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val tapped = injectViewerGesture(displayId, cx, cy, cx, cy, 55L)
+                if (tapped) {
+                    HostRuntimeState.recordAgentActivity(displayId, pkg, "Tap \"${label.take(22)}\"")
+                    return ok().put("performed", true).put("method", "coord_tap").put("matched_text", label)
+                        .put("x", cx.toInt()).put("y", cy.toInt())
+                }
+                return fail("action_not_performed", "Failed to tap matched element \"$label\".")
+            } finally {
+                match.recycle()
+            }
+        } finally {
+            root.recycle()
+        }
+    }
+
+    private fun findVisibleNodeByText(root: AccessibilityNodeInfo, query: String, exact: Boolean): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(AccessibilityNodeInfo.obtain(root))
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 1500) {
+            val cur = queue.removeFirst()
+            visited++
+            val t = if (cur.isPassword) null else cur.text?.toString()?.trim()
+            val d = if (cur.isPassword) null else cur.contentDescription?.toString()?.trim()
+            val matched = cur.isVisibleToUser && listOfNotNull(t, d).any { s ->
+                if (exact) s.equals(query, ignoreCase = true) else s.contains(query, ignoreCase = true)
+            }
+            if (matched) {
+                while (queue.isNotEmpty()) queue.removeFirst().recycle()
+                return cur
+            }
+            for (i in 0 until cur.childCount) {
+                cur.getChild(i)?.let { queue.add(it) }
+            }
+            cur.recycle()
+        }
+        while (queue.isNotEmpty()) queue.removeFirst().recycle()
+        return null
+    }
+
+    private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cur = node.parent
+        var hops = 0
+        while (cur != null && hops < 4) {
+            if (cur.isClickable && cur.isEnabled) return cur
+            val next = cur.parent
+            cur.recycle()
+            cur = next
+            hops++
+        }
+        cur?.recycle()
+        return null
     }
 
     private fun act(caller: String, observationId: String, action: JSONObject, requestedDisplayId: Int? = null): JSONObject {
@@ -469,7 +834,11 @@ class StyxAccessibilityService : AccessibilityService() {
             }
             if (!node.isVisibleToUser || !node.isEnabled) return fail("node_not_ready", "The observed node is not visible and enabled.")
             val arguments = Bundle()
-            val actionId = when (action.getString("type")) {
+            val actType = action.getString("type")
+            if (actType == "click" || actType == "long_click") {
+                checkSensitiveGuard(observed.displayId, observed.packageName, text ?: description, action)?.let { return it }
+            }
+            val actionId = when (actType) {
                 "click" -> AccessibilityNodeInfo.ACTION_CLICK
                 "long_click" -> AccessibilityNodeInfo.ACTION_LONG_CLICK
                 "set_text" -> {
@@ -494,15 +863,34 @@ class StyxAccessibilityService : AccessibilityService() {
         if (size == null || size.x != observed.width || size.y != observed.height) {
             return fail("stale_observation", "The display dimensions changed; observe before tapping.")
         }
-        val x = action.getDouble("x").toFloat()
-        val y = action.getDouble("y").toFloat()
+        val normalized = action.optString("coord_space", "pixel").equals("normalized", ignoreCase = true)
+        val rawX = action.getDouble("x").toFloat()
+        val rawY = action.getDouble("y").toFloat()
         val swipe = action.getString("type") == "swipe"
-        val endX = if (swipe) action.getDouble("end_x").toFloat() else x
-        val endY = if (swipe) action.getDouble("end_y").toFloat() else y
-        if (!x.isFinite() || !y.isFinite() || !endX.isFinite() || !endY.isFinite() ||
-            x < 0 || x >= observed.width || y < 0 || y >= observed.height ||
-            endX < 0 || endX >= observed.width || endY < 0 || endY >= observed.height) {
-            return fail("invalid_arguments", "Gesture points must be inside the observed display.")
+        val rawEndX = if (swipe) action.getDouble("end_x").toFloat() else rawX
+        val rawEndY = if (swipe) action.getDouble("end_y").toFloat() else rawY
+        val x: Float
+        val y: Float
+        val endX: Float
+        val endY: Float
+        if (normalized) {
+            if (!rawX.isFinite() || !rawY.isFinite() || !rawEndX.isFinite() || !rawEndY.isFinite() ||
+                rawX < 0f || rawX > 1000f || rawY < 0f || rawY > 1000f ||
+                rawEndX < 0f || rawEndX > 1000f || rawEndY < 0f || rawEndY > 1000f
+            ) {
+                return fail("invalid_arguments", "Normalized gesture points must be in 0..1000.")
+            }
+            x = ((rawX / 1000f) * (observed.width - 1)).coerceIn(0f, (observed.width - 1).toFloat())
+            y = ((rawY / 1000f) * (observed.height - 1)).coerceIn(0f, (observed.height - 1).toFloat())
+            endX = ((rawEndX / 1000f) * (observed.width - 1)).coerceIn(0f, (observed.width - 1).toFloat())
+            endY = ((rawEndY / 1000f) * (observed.height - 1)).coerceIn(0f, (observed.height - 1).toFloat())
+        } else {
+            x = rawX; y = rawY; endX = rawEndX; endY = rawEndY
+            if (!x.isFinite() || !y.isFinite() || !endX.isFinite() || !endY.isFinite() ||
+                x < 0 || x >= observed.width || y < 0 || y >= observed.height ||
+                endX < 0 || endX >= observed.width || endY < 0 || endY >= observed.height) {
+                return fail("invalid_arguments", "Gesture points must be inside the observed display.")
+            }
         }
         val duration = action.optLong("duration_ms", if (swipe) 300 else 50)
         if (duration <= 0 || duration > GestureDescription.getMaxGestureDuration()) return fail("invalid_arguments", "Unsupported gesture duration.")
@@ -544,7 +932,7 @@ class StyxAccessibilityService : AccessibilityService() {
             else fail("operation_timeout", "The gesture outcome is unknown; observe before continuing.", true)
     }
 
-    private fun screenshot(displayId: Int, maxDimension: Int): JSONObject {
+    private fun screenshot(displayId: Int, maxDimension: Int, quality: Int = 72): JSONObject {
         val done = CountDownLatch(1)
         var result: JSONObject? = null
         takeScreenshot(displayId, { runnable -> runnable.run() }, object : TakeScreenshotCallback {
@@ -557,7 +945,7 @@ class StyxAccessibilityService : AccessibilityService() {
                     hardware.recycle()
                     val scale = minOf(1.0, maxDimension.toDouble() / max(bitmap.width, bitmap.height))
                     val output = if (scale < 1) Bitmap.createScaledBitmap(bitmap, max(1, (bitmap.width * scale).roundToInt()), max(1, (bitmap.height * scale).roundToInt()), true) else bitmap
-                    val bytes = ByteArrayOutputStream().also { output.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+                    val bytes = ByteArrayOutputStream().also { output.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(35, 95), it) }.toByteArray()
                     result = ok().put("screenshot", JSONObject().put("mime_type", "image/jpeg")
                         .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)).put("width", output.width).put("height", output.height))
                     if (output !== bitmap) output.recycle()
@@ -581,14 +969,26 @@ class StyxAccessibilityService : AccessibilityService() {
     }
 
     private fun runSteps(caller: String, params: JSONObject): JSONObject {
-        val id = params.getString("observation_id")
-        val observed = observation(caller, id)
-            ?: return fail("stale_observation", "Observe the current screen before acting.")
-        val displayId = if (params.has("display_id")) params.getInt("display_id") else observed.displayId
-        if (displayId != observed.displayId)
-            return fail("stale_observation", "The observation belongs to a different display.")
+        val id = params.optString("observation_id", "").takeIf { it.isNotBlank() }
+        val observed = id?.let { observation(caller, it) }
         val steps = params.getJSONArray("steps")
+        val hasStaticStep = (0 until steps.length()).any { idx ->
+            val t = steps.optJSONObject(idx)?.optString("type", "") ?: ""
+            !isDynamicActionType(t)
+        }
+        if (hasStaticStep && observed == null) {
+            return fail("stale_observation", "Observe the current screen before acting.")
+        }
+        val displayId = when {
+            params.has("display_id") -> params.getInt("display_id")
+            observed != null -> observed.displayId
+            else -> Display.DEFAULT_DISPLAY
+        }
+        if (observed != null && displayId != observed.displayId) {
+            return fail("stale_observation", "The observation belongs to a different display.")
+        }
         val observeAfter = params.optBoolean("observe_after", false)
+        val settleMs = params.optLong("settle_ms", 700L)
         val results = JSONArray()
         var completed = 0
         var failure: JSONObject? = null
@@ -597,11 +997,16 @@ class StyxAccessibilityService : AccessibilityService() {
         for (index in 0 until steps.length()) {
             val result = try {
                 val step = steps.getJSONObject(index)
-                if (observeAfter && index == steps.length() - 1 &&
-                    step.optString("type") in setOf("click", "long_click", "back", "home", "recents")) {
+                val stepType = step.optString("type", "")
+                val mutatesScreen = stepType !in setOf("wait_for", "sleep")
+                if (observeAfter && index == steps.length() - 1 && mutatesScreen) {
                     lastActionEventSequence = synchronized(displayEvents.lock) { displayEvents.sequence }
                 }
-                act(caller, id, step, displayId)
+                if (isDynamicActionType(stepType)) {
+                    dynamicAct(caller, displayId, id, step)
+                } else {
+                    act(caller, id!!, step, displayId)
+                }
             } catch (error: JSONException) {
                 fail("invalid_arguments", "Invalid Android step.")
             } catch (error: InterruptedException) {
@@ -617,8 +1022,8 @@ class StyxAccessibilityService : AccessibilityService() {
         val response = JSONObject().put("ok", failure == null).put("completed_steps", completed).put("results", results)
         if (failure != null) response.put("error", failure).put("failed_step", completed)
         if (observeAfter) {
-            if (failure == null) lastActionEventSequence?.let { awaitScreenUpdate(displayId, it) }
-            response.put("observation", observe(caller, JSONObject().put("display_id", displayId)))
+            if (failure == null) lastActionEventSequence?.let { awaitScreenUpdate(displayId, it, settleMs) }
+            attachPostObservation(caller, displayId, params, response)
         }
         return response
     }
@@ -833,5 +1238,23 @@ class StyxAccessibilityService : AccessibilityService() {
 
     private fun ok() = JSONObject().put("ok", true)
     private fun fail(code: String, message: String, uncertain: Boolean = false) = AndroidPlatform.failure(code, message, uncertain)
-    companion object { @Volatile var instance: StyxAccessibilityService? = null; private set }
+    companion object {
+        @Volatile var instance: StyxAccessibilityService? = null; private set
+
+        private val SENSITIVE_CONFIRM_PATTERNS = listOf(
+            "确认支付",
+            "立即付款",
+            "立即支付",
+            "免密支付",
+            "确认转账",
+            "刷脸支付",
+            "确认付款",
+            "注销账号",
+            "Pay Now",
+            "Confirm Payment",
+            "Authorize Payment",
+            "Confirm Transfer",
+            "Delete Account",
+        )
+    }
 }

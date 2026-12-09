@@ -345,6 +345,8 @@ impl AndroidCommand {
             "android_create_display"
             | "android_destroy_display"
             | "android_launch_app"
+            | "android_open_url"
+            | "android_stop_app"
             | "android_act"
             | "android_request_intervention" => Ok(CapabilityId::AndroidAct),
             "android_run_steps" => Ok(CapabilityId::AndroidRunSteps),
@@ -385,6 +387,27 @@ impl AndroidCommand {
                 {
                     return Err(ErrorCategory::InvalidRequest);
                 }
+            }
+            "android_open_url" => {
+                self.arguments
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 2048)
+                    .ok_or(ErrorCategory::InvalidRequest)?;
+                if let Some(d) = self.arguments.get("display_id")
+                    && d.as_u64().is_none()
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+            }
+            "android_stop_app" => {
+                self.arguments
+                    .get("package_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or(ErrorCategory::InvalidRequest)?;
             }
             "android_intervention_status" => {
                 if let Some(id) = self.arguments.get("intervention_id")

@@ -2187,6 +2187,8 @@ mod tests {
             "android_act",
             "android_run_steps",
             "android_launch_app",
+            "android_open_url",
+            "android_stop_app",
             "android_destroy_display",
             "android_request_intervention",
             "android_intervention_status",

@@ -5,7 +5,7 @@ fn args(v: Value) -> Option<Map<String, Value>> {
 }
 #[test]
 fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
-    assert_eq!(PUBLIC.len(), 44);
+    assert_eq!(PUBLIC.len(), 46);
     for name in ["list_apps", "list_windows", "click", "press_key", "scroll"] {
         assert!(!PUBLIC.iter().any(|tool| tool.name == name));
     }
@@ -16,7 +16,7 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         .iter()
         .filter(|tool| tool.name.starts_with("android_"))
         .collect();
-    assert_eq!(display_tools.len(), 9);
+    assert_eq!(display_tools.len(), 11);
     let list = display_tools
         .iter()
         .find(|tool| tool.name == "android_list_displays")
@@ -70,8 +70,21 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         "clear_task":true
     })));
     assert!(!launch_validator.is_valid(&json!({"display_id":7})));
+    let open_url_schema = serde_json::to_value(
+        display_tools.iter().find(|tool| tool.name == "android_open_url").unwrap(),
+    ).unwrap();
+    let open_url_v = jsonschema::validator_for(&open_url_schema["inputSchema"]).unwrap();
+    assert!(open_url_v.is_valid(&json!({"url":"https://example.com","display_id":7,"observe_after":true})));
+    assert!(!open_url_v.is_valid(&json!({"display_id":7})));
+    let stop_app_schema = serde_json::to_value(
+        display_tools.iter().find(|tool| tool.name == "android_stop_app").unwrap(),
+    ).unwrap();
+    let stop_app_v = jsonschema::validator_for(&stop_app_schema["inputSchema"]).unwrap();
+    assert!(stop_app_v.is_valid(&json!({"package_name":"com.example.app"})));
+    assert!(!stop_app_v.is_valid(&json!({})));
     for name in [
         "android_launch_app",
+        "android_open_url",
         "android_observe",
         "android_act",
         "android_run_steps",
