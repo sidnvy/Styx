@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -23,6 +24,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -46,8 +48,29 @@ class MainActivity : Activity() {
     private var cachedPaired = false
     private var cachedPerms = JSONObject()
     private var cachedDisplays = JSONArray()
-    private var activeViewer: VirtualDisplayViewerDialog? = null
+    private enum class LayoutMode { SLIM_RAIL, COMPACT, EXPANDED_DUAL }
 
+    private var currentLayoutMode = LayoutMode.COMPACT
+    private var selectedDisplayId: Int = -1
+    private var compactFocusGlass: Boolean = false
+    private var diagnosticsExpanded: Boolean = false
+    private var diagnosticsUserToggled: Boolean = false
+
+    private lateinit var adaptiveRoot: FrameLayout
+    private lateinit var dualContainer: LinearLayout
+    private lateinit var leftPaneHost: FrameLayout
+    private lateinit var paneDivider: View
+    private lateinit var rightPaneHost: FrameLayout
+    private lateinit var glassCanvasView: VirtualDisplayCanvasView
+    private lateinit var slimRailContainer: LinearLayout
+    private lateinit var slimStatusDot: View
+    private lateinit var slimChipText: TextView
+    private lateinit var slimDetailText: TextView
+    private lateinit var slimActionBtn: Button
+    private lateinit var diagnosticsToggleRow: LinearLayout
+    private lateinit var diagnosticsToggleLabel: TextView
+    private lateinit var diagnosticsToggleChevron: TextView
+    private lateinit var diagnosticsBody: LinearLayout
     private lateinit var mainScroll: ScrollView
     private lateinit var statusPill: TextView
     private lateinit var headerTitle: TextView
@@ -164,28 +187,112 @@ class MainActivity : Activity() {
         activityCard = buildActivityCard()
         root.addView(activityCard, ui.marginParams(top = 14))
 
-        readinessCard = buildReadinessCard()
-        root.addView(readinessCard, ui.marginParams(top = 14))
+        diagnosticsToggleRow = buildDiagnosticsToggleRow()
+        root.addView(diagnosticsToggleRow, ui.marginParams(top = 14))
 
+        diagnosticsBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        readinessCard = buildReadinessCard()
+        diagnosticsBody.addView(readinessCard, ui.marginParams(top = 10))
         hostManageCard = buildHostManagementCard(settings)
-        root.addView(hostManageCard, ui.marginParams(top = 14))
+        diagnosticsBody.addView(hostManageCard, ui.marginParams(top = 12))
+        root.addView(diagnosticsBody)
 
         mainScroll = ScrollView(this).apply {
             setBackgroundColor(ui.bgColor)
             isFillViewport = true
             addView(root)
-            fitsSystemWindows = true
         }
-        mainScroll.setOnApplyWindowInsetsListener { v, insets ->
-            val bars = insets.getInsets(WindowInsets.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+
+        glassCanvasView = VirtualDisplayCanvasView(this, ui).apply {
+            setOnResolvedListener {
+                if (currentLayoutMode == LayoutMode.COMPACT) {
+                    compactFocusGlass = false
+                    applyAdaptiveLayout(force = true)
+                }
+            }
         }
-        setContentView(mainScroll)
+
+        leftPaneHost = FrameLayout(this).apply {
+            addView(mainScroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+        }
+        paneDivider = View(this).apply {
+            setBackgroundColor(ui.cardBorder)
+            visibility = View.GONE
+        }
+        rightPaneHost = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0D12"))
+            addView(glassCanvasView, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            visibility = View.GONE
+        }
+
+        dualContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(ui.bgColor)
+            addView(leftPaneHost, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(paneDivider, LinearLayout.LayoutParams(ui.dp(1), LinearLayout.LayoutParams.MATCH_PARENT))
+            addView(rightPaneHost, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+
+        slimRailContainer = buildSlimRailView()
+
+        adaptiveRoot = FrameLayout(this).apply {
+            setBackgroundColor(ui.bgColor)
+            addView(dualContainer, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(slimRailContainer, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+            addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ ->
+                if ((r - l) != (or - ol) && (r - l) > 0) {
+                    post { applyAdaptiveLayout(force = false) }
+                }
+            }
+        }
+        setContentView(adaptiveRoot)
         cachedPaired = CredentialStore(applicationContext).exists()
         cachedPerms = AndroidPlatform.readiness(applicationContext)
+        applyAdaptiveLayout(force = true)
         renderConsole(HostRuntimeState.snapshot())
         handleIncomingIntent(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        adaptiveRoot.post {
+            applyAdaptiveLayout(force = true)
+            renderConsole(HostRuntimeState.snapshot())
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (currentLayoutMode == LayoutMode.COMPACT && compactFocusGlass) {
+            compactFocusGlass = false
+            applyAdaptiveLayout(force = true)
+            renderConsole(HostRuntimeState.snapshot())
+            return
+        }
+        super.onBackPressed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -199,6 +306,7 @@ class MainActivity : Activity() {
         visible = true
         HostRuntimeState.addListener(notifyImmediately = true, runtimeListener)
         refreshPlatformFacts(syncNative = true)
+        syncGlassCanvasActivity()
         main.postDelayed(periodicDisplayPoll, 2400L)
     }
 
@@ -206,12 +314,12 @@ class MainActivity : Activity() {
         visible = false
         main.removeCallbacks(periodicDisplayPoll)
         HostRuntimeState.removeListener(runtimeListener)
+        glassCanvasView.setActive(false)
         super.onStop()
     }
 
     override fun onDestroy() {
-        activeViewer?.dismiss()
-        activeViewer = null
+        glassCanvasView.release()
         worker.shutdown()
         super.onDestroy()
     }
@@ -219,6 +327,190 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshPlatformFacts(syncNative = false)
+    }
+
+    private fun buildDiagnosticsToggleRow(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ui.roundedRect(ui.cardBg, ui.cardBorder, ui.dp(14))
+            setPadding(ui.dp(16), ui.dp(13), ui.dp(16), ui.dp(13))
+            visibility = View.GONE
+            setOnClickListener {
+                diagnosticsUserToggled = true
+                diagnosticsExpanded = !diagnosticsExpanded
+                updateDiagnosticsDrawerVisibility()
+            }
+        }
+        diagnosticsToggleLabel = TextView(this).apply {
+            text = "Device & Diagnostics"
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ui.textPrimary)
+        }
+        diagnosticsToggleChevron = TextView(this).apply {
+            text = "Show"
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ui.textSecondary)
+        }
+        row.addView(diagnosticsToggleLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(diagnosticsToggleChevron)
+        return row
+    }
+
+    private fun updateDiagnosticsDrawerVisibility() {
+        diagnosticsBody.visibility = if (diagnosticsExpanded) View.VISIBLE else View.GONE
+        diagnosticsToggleChevron.text = if (diagnosticsExpanded) "Hide" else "Show"
+    }
+
+    private fun buildSlimRailView(): LinearLayout {
+        val rail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0B0D12"))
+            setPadding(ui.dp(6), ui.dp(16), ui.dp(6), ui.dp(16))
+            visibility = View.GONE
+        }
+        val icon = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        rail.addView(icon, LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)))
+
+        slimStatusDot = View(this).apply {
+            background = ui.roundedRect(ui.greenText, 0, ui.dp(999))
+        }
+        rail.addView(slimStatusDot, LinearLayout.LayoutParams(ui.dp(10), ui.dp(10)).apply {
+            topMargin = ui.dp(12)
+        })
+
+        slimChipText = TextView(this).apply {
+            text = "Ready"
+            textSize = 11.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.parseColor("#F9FAFB"))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        rail.addView(slimChipText, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = ui.dp(10) })
+
+        slimDetailText = TextView(this).apply {
+            text = "Tap to expand"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        rail.addView(slimDetailText, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = ui.dp(8) })
+
+        // Spacer pushing quick action button to ergonomic thumb zone
+        rail.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+
+        slimActionBtn = Button(this).apply {
+            text = "Pause"
+            isAllCaps = false
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.parseColor("#F3F4F6"))
+            background = ui.roundedRect(Color.parseColor("#1F2430"), Color.parseColor("#374151"), ui.dp(10))
+            stateListAnimator = null
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(ui.dp(4), ui.dp(10), ui.dp(4), ui.dp(10))
+            setOnClickListener {
+                if (hostActive) HostRuntimeState.toggleMainScreenPaused() else startHost()
+            }
+        }
+        rail.addView(slimActionBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+        return rail
+    }
+
+    private fun computeWindowWidthDp(): Int {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val rootW = adaptiveRoot.width
+        return if (rootW > 0) (rootW / density).toInt() else resources.configuration.screenWidthDp
+    }
+
+    private fun applyAdaptiveLayout(force: Boolean) {
+        val widthDp = computeWindowWidthDp()
+        val nextMode = when {
+            widthDp in 1 until 250 -> LayoutMode.SLIM_RAIL
+            widthDp >= 640 -> LayoutMode.EXPANDED_DUAL
+            else -> LayoutMode.COMPACT
+        }
+        val modeChanged = nextMode != currentLayoutMode
+        currentLayoutMode = nextMode
+        if (!force && !modeChanged) return
+
+        when (nextMode) {
+            LayoutMode.SLIM_RAIL -> {
+                dualContainer.visibility = View.GONE
+                slimRailContainer.visibility = View.VISIBLE
+                glassCanvasView.setActive(false)
+            }
+            LayoutMode.EXPANDED_DUAL -> {
+                slimRailContainer.visibility = View.GONE
+                dualContainer.visibility = View.VISIBLE
+                val leftWidthPx = ui.dp((widthDp * 0.42f).toInt().coerceIn(330, 390))
+                leftPaneHost.layoutParams = LinearLayout.LayoutParams(leftWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
+                leftPaneHost.visibility = View.VISIBLE
+                paneDivider.visibility = View.VISIBLE
+                rightPaneHost.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                rightPaneHost.visibility = View.VISIBLE
+                glassCanvasView.configureBackAction(null, null)
+                syncGlassCanvasActivity()
+            }
+            LayoutMode.COMPACT -> {
+                slimRailContainer.visibility = View.GONE
+                dualContainer.visibility = View.VISIBLE
+                paneDivider.visibility = View.GONE
+                if (compactFocusGlass && selectedDisplayId > 0) {
+                    leftPaneHost.visibility = View.GONE
+                    rightPaneHost.layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                    )
+                    rightPaneHost.visibility = View.VISIBLE
+                    glassCanvasView.configureBackAction("Console") {
+                        compactFocusGlass = false
+                        applyAdaptiveLayout(force = true)
+                        renderConsole(HostRuntimeState.snapshot())
+                    }
+                    syncGlassCanvasActivity()
+                } else {
+                    leftPaneHost.layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                    )
+                    leftPaneHost.visibility = View.VISIBLE
+                    rightPaneHost.visibility = View.GONE
+                    glassCanvasView.setActive(false)
+                }
+            }
+        }
+    }
+
+    private fun syncGlassCanvasActivity() {
+        val shouldShowCanvas = visible && when (currentLayoutMode) {
+            LayoutMode.EXPANDED_DUAL -> true
+            LayoutMode.COMPACT -> compactFocusGlass && selectedDisplayId > 0
+            LayoutMode.SLIM_RAIL -> false
+        }
+        glassCanvasView.setActive(shouldShowCanvas && selectedDisplayId > 0)
     }
 
     private fun buildHeader(): LinearLayout {
@@ -624,8 +916,44 @@ class MainActivity : Activity() {
         val showConsole = paired
         screensCard.visibility = if (showConsole) View.VISIBLE else View.GONE
         activityCard.visibility = if (showConsole) View.VISIBLE else View.GONE
+        diagnosticsToggleRow.visibility = if (showConsole) View.VISIBLE else View.GONE
         readinessCard.visibility = if (allSetupDone) View.VISIBLE else View.GONE
         hostManageCard.visibility = if (showConsole) View.VISIBLE else View.GONE
+        if (showConsole) {
+            val needsAttention = !accReady || !helperReady || snap.hostState in setOf("revoked", "failed")
+            if (!diagnosticsUserToggled) {
+                diagnosticsExpanded = needsAttention
+            }
+            diagnosticsToggleLabel.text = if (needsAttention) "Device & Diagnostics · Attention" else "Device & Diagnostics"
+            updateDiagnosticsDrawerVisibility()
+        } else {
+            diagnosticsBody.visibility = View.GONE
+        }
+
+        // Update 90:10 Slim Edge Rail state
+        val slimDotColor = when {
+            !paired || !hostActive -> ui.neutralText
+            snap.activeIntervention?.status == "pending" -> ui.amberText
+            snap.hostState == "connected" -> ui.greenText
+            snap.hostState in setOf("revoked", "failed") -> ui.redText
+            else -> ui.amberText
+        }
+        slimStatusDot.background = ui.roundedRect(slimDotColor, 0, ui.dp(999))
+        slimChipText.text = if (paired) snap.statusChipText() else "Setup"
+        val activeBg = snap.activeBackgroundDisplays().firstOrNull()
+        slimDetailText.text = when {
+            snap.activeIntervention?.status == "pending" -> "D${snap.activeIntervention.displayId} needs you"
+            activeBg != null -> "D${activeBg.displayId} live"
+            snap.mainScreenPausedManual -> "Main paused"
+            hostActive -> "Tap to expand"
+            else -> "Stopped"
+        }
+        slimActionBtn.text = when {
+            !hostActive -> "Start"
+            snap.mainScreenPausedManual -> "Resume"
+            else -> "Pause"
+        }
+        glassCanvasView.renderRuntimeState(snap)
 
         if (showConsole) {
             renderScreensSection(snap, accReady, helperReady)
@@ -713,35 +1041,73 @@ class MainActivity : Activity() {
             }
         }
 
-        virtualDisplaysContainer.removeAllViews()
-        var virtualCount = 0
+        data class VirtualRowInfo(val id: Int, val name: String, val w: Int, val h: Int, val pkg: String?, val act: String?)
+        val virtualList = mutableListOf<VirtualRowInfo>()
         for (i in 0 until cachedDisplays.length()) {
             val d = cachedDisplays.optJSONObject(i) ?: continue
             val id = d.optInt("display_id", 0)
             if (id <= 0) continue
-            virtualCount++
             val name = d.optString("name", "Display $id")
             val w = d.optInt("width", 1080)
             val h = d.optInt("height", 2340)
             val pkg = d.optString("package_name", "").takeIf { it.isNotBlank() && it != "null" }
                 ?: snap.displayActivities[id]?.packageName
             val act = snap.displayActivities[id]?.lastAction
+            virtualList.add(VirtualRowInfo(id, name, w, h, pkg, act))
+        }
+
+        // Maintain valid selectedDisplayId; auto-pick active virtual display in Expanded List-Detail
+        if (selectedDisplayId > 0 && virtualList.none { it.id == selectedDisplayId }) {
+            selectedDisplayId = -1
+            if (compactFocusGlass) {
+                compactFocusGlass = false
+                applyAdaptiveLayout(force = true)
+            }
+        }
+        if (selectedDisplayId <= 0 && virtualList.isNotEmpty() && currentLayoutMode == LayoutMode.EXPANDED_DUAL) {
+            selectedDisplayId = snap.activeBackgroundDisplays().firstOrNull()?.displayId
+                ?.takeIf { id -> virtualList.any { it.id == id } }
+                ?: virtualList.first().id
+        }
+
+        val selectedInfo = virtualList.firstOrNull { it.id == selectedDisplayId }
+        if (selectedInfo != null) {
+            glassCanvasView.bindDisplay(
+                displayId = selectedInfo.id,
+                title = selectedInfo.pkg?.substringAfterLast('.') ?: selectedInfo.name,
+                width = selectedInfo.w,
+                height = selectedInfo.h,
+                detailSuffix = selectedInfo.act,
+            )
+            syncGlassCanvasActivity()
+        } else {
+            glassCanvasView.showIdleState(helperReady)
+        }
+
+        virtualDisplaysContainer.removeAllViews()
+        for ((idx, item) in virtualList.withIndex()) {
+            val isSelected = currentLayoutMode == LayoutMode.EXPANDED_DUAL && item.id == selectedDisplayId
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = ui.roundedRect(ui.subCardBg, ui.cardBorder, ui.dp(12))
+                background = ui.roundedRect(
+                    if (isSelected) ui.greenBg else ui.subCardBg,
+                    if (isSelected) ui.greenText else ui.cardBorder,
+                    ui.dp(12),
+                )
                 setPadding(ui.dp(14), ui.dp(11), ui.dp(12), ui.dp(11))
+                setOnClickListener { openDisplayViewer(item.id, item.name, item.w, item.h) }
             }
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this).apply {
-                text = "$name · Display $id"
+                text = "${item.name} · Display ${item.id}"
                 textSize = 14f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setTextColor(ui.textPrimary)
             })
-            val detailParts = mutableListOf("${w}×${h}")
-            pkg?.substringAfterLast('.')?.let { detailParts.add(it) }
-            act?.let { detailParts.add(it) }
+            val detailParts = mutableListOf("${item.w}×${item.h}")
+            item.pkg?.substringAfterLast('.')?.let { detailParts.add(it) }
+            item.act?.let { detailParts.add(it) }
             col.addView(TextView(this).apply {
                 text = detailParts.joinToString(" · ")
                 textSize = 12f
@@ -750,10 +1116,15 @@ class MainActivity : Activity() {
                 ellipsize = TextUtils.TruncateAt.END
             })
             row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(10) })
-            row.addView(ui.compactChipButton("Peek") { openDisplayViewer(id, name, w, h) })
-            virtualDisplaysContainer.addView(row, ui.marginParams(top = if (virtualCount == 1) 0 else 8))
+            val chipLabel = if (isSelected) "Live" else "View"
+            val chipBg = if (isSelected) ui.greenBg else Color.TRANSPARENT
+            val chipFg = if (isSelected) ui.greenText else ui.textPrimary
+            row.addView(ui.compactChipButton(chipLabel, bg = chipBg, fg = chipFg) {
+                openDisplayViewer(item.id, item.name, item.w, item.h)
+            })
+            virtualDisplaysContainer.addView(row, ui.marginParams(top = if (idx == 0) 0 else 8))
         }
-        if (virtualCount == 0) {
+        if (virtualList.isEmpty()) {
             virtualDisplaysContainer.addView(TextView(this).apply {
                 text = if (helperReady) {
                     "No virtual displays active · Agents create isolated screens on demand."
@@ -813,20 +1184,26 @@ class MainActivity : Activity() {
     }
 
     private fun openDisplayViewer(displayId: Int, fallbackName: String? = null, fallbackW: Int = 1080, fallbackH: Int = 2340) {
-        activeViewer?.dismiss()
         var name = fallbackName ?: "Virtual Display"
         var w = fallbackW
         var h = fallbackH
         for (i in 0 until cachedDisplays.length()) {
             val d = cachedDisplays.optJSONObject(i) ?: continue
             if (d.optInt("display_id", -1) == displayId) {
-                name = d.optString("name", name)
+                val pkg = d.optString("package_name", "").takeIf { it.isNotBlank() && it != "null" }
+                name = pkg?.substringAfterLast('.') ?: d.optString("name", name)
                 w = d.optInt("width", w)
                 h = d.optInt("height", h)
                 break
             }
         }
-        activeViewer = VirtualDisplayViewerDialog(this, displayId, name, w, h).also { it.show() }
+        selectedDisplayId = displayId
+        if (currentLayoutMode == LayoutMode.COMPACT) {
+            compactFocusGlass = true
+        }
+        glassCanvasView.bindDisplay(displayId, name, w, h)
+        applyAdaptiveLayout(force = true)
+        renderConsole(HostRuntimeState.snapshot())
     }
 
     private fun showVDisplayHelperDialog() {
