@@ -13,3 +13,11 @@
 }
 -keep class com.styx.host.vdisplay.VDisplayHelperMain$HelperBinder { *; }
 -keep class com.styx.host.vdisplay.VDisplayBinderProvider { *; }
+
+# v2 JNI real-time status push & OS network cutover entrypoints
+-keepclassmembers class com.styx.host.AndroidPlatform {
+    public void onHostStatusChanged(java.lang.String);
+}
+-keepclassmembers class com.styx.host.NativeHost {
+    public static native java.lang.String notifyNetworkChanged(boolean);
+}

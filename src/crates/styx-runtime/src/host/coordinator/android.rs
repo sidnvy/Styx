@@ -25,7 +25,7 @@ impl HostCoordinator {
         if !readiness.accessibility {
             return Err(ErrorCategory::PermissionRequired.into());
         }
-        if readiness.device_locked {
+        if readiness.device_locked && !command.allows_locked_device() {
             return Err(ErrorCategory::SessionLocked.into());
         }
         let execution = self.execution_before(None).await?;

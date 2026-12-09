@@ -38,6 +38,7 @@ import kotlin.math.roundToInt
 /** A platform adapter only: no socket, pairing key, Gateway session, or alternate authorization. */
 class StyxAccessibilityService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
+    private var pillOverlay: DynamicPillOverlay? = null
     private data class ObservationKey(val caller: String, val displayId: Int)
     private val observations = ConcurrentHashMap<ObservationKey, Observation>()
 
@@ -58,7 +59,15 @@ class StyxAccessibilityService : AccessibilityService() {
     private data class Observation(val id: String, val displayId: Int, val windowId: Int, val packageName: String?,
                                    val width: Int, val height: Int, val targets: Map<String, Target>)
 
-    override fun onServiceConnected() { instance = this }
+    override fun onServiceConnected() {
+        instance = this
+        HostRuntimeState.notifyPlatformStateChanged()
+        main.post {
+            if (pillOverlay == null && instance === this) {
+                pillOverlay = DynamicPillOverlay(this).also { it.attach() }
+            }
+        }
+    }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val kind = event?.eventType ?: return
         if (kind != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -122,7 +131,17 @@ class StyxAccessibilityService : AccessibilityService() {
         }
     }
     override fun onInterrupt() { clearObservation() }
-    override fun onDestroy() { instance = null; clearObservation(); super.onDestroy() }
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        val overlay = pillOverlay
+        pillOverlay = null
+        main.post { overlay?.detach() }
+        clearObservation()
+        HostRuntimeState.notifyPlatformStateChanged()
+        super.onDestroy()
+    }
     fun clearObservation() { observations.clear() }
     fun releaseCaller(caller: String) { observations.keys.removeIf { it.caller == caller } }
 
@@ -256,6 +275,9 @@ class StyxAccessibilityService : AccessibilityService() {
         if (pkg.isBlank()) return fail("invalid_arguments", "package_name is required.")
         val displayId = params.optInt("display_id", Display.DEFAULT_DISPLAY)
         if (displayId < 0) return fail("invalid_arguments", "display_id must be nonnegative.")
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            HostRuntimeState.checkMainScreenMutationGate()?.let { (code, msg) -> return fail(code, msg) }
+        }
         if (display(displayId) == null) {
             return fail("display_not_found", "The selected Android display no longer exists.")
         }
@@ -289,6 +311,7 @@ class StyxAccessibilityService : AccessibilityService() {
             }
         }
         if (result.optBoolean("ok", false)) {
+            HostRuntimeState.recordAgentActivity(displayId, pkg, "Launch ${pkg.substringAfterLast('.')}")
             awaitScreenUpdate(displayId, seq)
         }
         return result
@@ -351,6 +374,9 @@ class StyxAccessibilityService : AccessibilityService() {
         }
         val current = Observation(id, displayId, windowId, packageName, size.x, size.y, targets)
         observations[ObservationKey(caller, displayId)] = current
+        if (displayId > 0) {
+            HostRuntimeState.recordAgentActivity(displayId, packageName, "Observe screen", logToFeed = false)
+        }
         val result = ok().put("observation_id", id).put("display_id", displayId).put("package_name", packageName ?: JSONObject.NULL)
             .put("window_id", windowId).put("permission_state", readiness)
             .put("display", JSONObject().put("width", size.x).put("height", size.y)
@@ -376,13 +402,18 @@ class StyxAccessibilityService : AccessibilityService() {
             ?: return fail("stale_observation", "Observe the current screen before acting.")
         if (requestedDisplayId != null && requestedDisplayId != observed.displayId)
             return fail("stale_observation", "The observation belongs to a different display.")
+        if (observed.displayId == Display.DEFAULT_DISPLAY) {
+            HostRuntimeState.checkMainScreenMutationGate()?.let { (code, msg) -> return fail(code, msg) }
+        }
         val root = rootOnDisplay(observed.displayId)
             ?: return fail("no_active_window", "The observed display has no accessible app window.")
         try {
             if (root.windowId != observed.windowId || root.packageName?.toString() != observed.packageName) {
                 return fail("stale_observation", "The active window changed; observe it before acting.")
             }
-            return when (action.getString("type")) {
+            val actionType = action.getString("type")
+            val summary = summarizeAction(observed, actionType, action)
+            val outcome = when (actionType) {
                 "back", "home", "recents" -> {
                     if (observed.displayId != Display.DEFAULT_DISPLAY) {
                         if (!VDisplayClient.isConnected) {
@@ -405,6 +436,10 @@ class StyxAccessibilityService : AccessibilityService() {
                 "click", "long_click", "set_text", "scroll_forward", "scroll_backward" -> nodeAction(root, observed, action)
                 else -> fail("unsupported_action", "Unknown Android action.")
             }
+            if (outcome.optBoolean("ok", false)) {
+                HostRuntimeState.recordAgentActivity(observed.displayId, observed.packageName, summary)
+            }
+            return outcome
         } finally { root.recycle() }
     }
 
@@ -471,17 +506,31 @@ class StyxAccessibilityService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
         val done = CountDownLatch(1)
         var result: JSONObject? = null
+        val onMainDisplay = observed.displayId == Display.DEFAULT_DISPLAY
         main.post {
             if (observations[ObservationKey(caller, observed.displayId)]?.id != observed.id) {
                 result = fail("stale_observation", "The observation was released before gesture dispatch.")
                 done.countDown()
                 return@post
             }
+            if (onMainDisplay) HostRuntimeState.beginAgentMainGesture()
             val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) { result = ok().put("performed", true); done.countDown() }
-                override fun onCancelled(gestureDescription: GestureDescription?) { result = fail("gesture_cancelled", "Android cancelled the gesture; observe its effect.", true); done.countDown() }
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (onMainDisplay) HostRuntimeState.endAgentMainGesture()
+                    result = ok().put("performed", true)
+                    done.countDown()
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (onMainDisplay) HostRuntimeState.endAgentMainGesture()
+                    result = fail("gesture_cancelled", "Android cancelled the gesture; observe its effect.", true)
+                    done.countDown()
+                }
             }, main)
-            if (!accepted) { result = fail("action_not_performed", "Android did not accept the gesture."); done.countDown() }
+            if (!accepted) {
+                if (onMainDisplay) HostRuntimeState.endAgentMainGesture()
+                result = fail("action_not_performed", "Android did not accept the gesture.")
+                done.countDown()
+            }
         }
         return if (done.await(duration + 5000, TimeUnit.MILLISECONDS)) result!!
             else fail("operation_timeout", "The gesture outcome is unknown; observe before continuing.", true)
@@ -564,6 +613,143 @@ class StyxAccessibilityService : AccessibilityService() {
             response.put("observation", observe(caller, JSONObject().put("display_id", displayId)))
         }
         return response
+    }
+
+    private fun summarizeAction(observed: Observation, type: String, action: JSONObject): String {
+        return when (type) {
+            "click", "long_click" -> {
+                val target = observed.targets[action.optString("node_id")]
+                val rawLabel = target?.text ?: target?.description
+                val clean = rawLabel?.trim()?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() }
+                val verb = if (type == "long_click") "Hold" else "Tap"
+                if (clean != null) "$verb \"${clean.take(22)}\"" else verb
+            }
+            "set_text" -> "Enter text"
+            "scroll_forward", "scroll_backward" -> "Scroll"
+            "tap" -> "Tap (${action.optDouble("x", 0.0).toInt()}, ${action.optDouble("y", 0.0).toInt()})"
+            "swipe" -> "Swipe"
+            "back" -> "Navigate Back"
+            "home" -> "Navigate Home"
+            "recents" -> "Open Recents"
+            else -> type
+        }
+    }
+
+    fun inspectDisplaysForUi(): JSONObject {
+        val helperConnected = VDisplayClient.isConnected
+        val managedIds = if (helperConnected) VDisplayClient.listManagedDisplayIds() else emptySet()
+        val displays = JSONArray()
+        val allWindows = runCatching { windowsOnAllDisplays }.getOrNull()
+        for (target in getSystemService(DisplayManager::class.java).displays) {
+            val size = displaySize(target)
+            var activePkg: String? = null
+            for (w in allWindows?.get(target.displayId).orEmpty()) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    val root = w.root
+                    val pkg = try { root?.packageName?.toString() } finally { root?.recycle() }
+                    if (pkg != null && (w.isFocused || w.isActive || activePkg == null)) {
+                        activePkg = pkg
+                        if (w.isFocused || w.isActive) break
+                    }
+                }
+            }
+            displays.put(
+                JSONObject()
+                    .put("display_id", target.displayId)
+                    .put("name", target.name ?: "Display ${target.displayId}")
+                    .put("width", size.x)
+                    .put("height", size.y)
+                    .put("managed", target.displayId in managedIds)
+                    .put("package_name", activePkg ?: JSONObject.NULL)
+            )
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("vdisplay_helper_connected", helperConnected)
+            .put("displays", displays)
+    }
+
+    fun capturePreviewFrame(displayId: Int, maxDimension: Int = 960): Triple<Bitmap?, Point?, String?> {
+        val target = display(displayId) ?: return Triple(null, null, "Display $displayId is no longer available.")
+        val nativeSize = displaySize(target)
+        val helperCapture = if (VDisplayClient.isManagedDisplay(displayId)) {
+            VDisplayClient.captureDisplay(displayId, maxDimension).takeIf { it.optBoolean("ok", false) }
+        } else {
+            null
+        }
+        val capture = helperCapture ?: screenshot(displayId, maxDimension)
+        if (!capture.optBoolean("ok", false)) {
+            val msg = capture.optJSONObject("error")?.optString("message") ?: "Screen capture unavailable."
+            return Triple(null, nativeSize, msg)
+        }
+        val b64 = capture.optJSONObject("screenshot")?.optString("data").orEmpty()
+        if (b64.isEmpty()) return Triple(null, nativeSize, "Empty screen frame.")
+        return try {
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            if (bmp != null) Triple(bmp, nativeSize, null) else Triple(null, nativeSize, "Could not decode frame.")
+        } catch (_: Exception) {
+            Triple(null, nativeSize, "Frame decode error.")
+        }
+    }
+
+    fun injectViewerGesture(
+        displayId: Int,
+        x: Float,
+        y: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long,
+    ): Boolean {
+        val target = display(displayId) ?: return false
+        val size = displaySize(target)
+        val cx = x.coerceIn(0f, (size.x - 1).coerceAtLeast(1).toFloat())
+        val cy = y.coerceIn(0f, (size.y - 1).coerceAtLeast(1).toFloat())
+        val ex = endX.coerceIn(0f, (size.x - 1).coerceAtLeast(1).toFloat())
+        val ey = endY.coerceIn(0f, (size.y - 1).coerceAtLeast(1).toFloat())
+        val dur = durationMs.coerceIn(45L, 1400L)
+        if (displayId != Display.DEFAULT_DISPLAY && VDisplayClient.isConnected) {
+            return VDisplayClient.injectTouch(displayId, cx, cy, ex, ey, dur).optBoolean("ok", false)
+        }
+        val swipe = kotlin.math.hypot((ex - cx).toDouble(), (ey - cy).toDouble()) >= 6.0
+        val path = Path().apply {
+            moveTo(cx, cy)
+            if (swipe) lineTo(ex, ey)
+        }
+        val gesture = GestureDescription.Builder()
+            .setDisplayId(displayId)
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, dur))
+            .build()
+        val latch = CountDownLatch(1)
+        var okResult = false
+        main.post {
+            val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    okResult = true
+                    latch.countDown()
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    latch.countDown()
+                }
+            }, main)
+            if (!accepted) latch.countDown()
+        }
+        latch.await(dur + 2000L, TimeUnit.MILLISECONDS)
+        return okResult
+    }
+
+    fun injectViewerNav(displayId: Int, keyCode: Int): Boolean {
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            if (!VDisplayClient.isConnected) return false
+            return VDisplayClient.injectKey(displayId, keyCode).optBoolean("ok", false)
+        }
+        val global = when (keyCode) {
+            KeyEvent.KEYCODE_BACK -> GLOBAL_ACTION_BACK
+            KeyEvent.KEYCODE_HOME -> GLOBAL_ACTION_HOME
+            KeyEvent.KEYCODE_APP_SWITCH -> GLOBAL_ACTION_RECENTS
+            else -> return false
+        }
+        return performGlobalAction(global)
     }
 
     private fun ok() = JSONObject().put("ok", true)

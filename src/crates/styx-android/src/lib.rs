@@ -5,7 +5,7 @@
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString, JValue},
-    sys::jstring,
+    sys::{jboolean, jstring},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +17,7 @@ use std::{
 };
 use styx_contracts::error::ErrorCategory;
 use styx_runtime::{
-    android::{self, RunStatus},
+    android::{self, AndroidNetworkControl, RunStatus},
     enrollment::client::{self, ClientError, CredentialStore},
     host::android::AndroidPlatform as HostPlatform,
 };
@@ -91,6 +91,19 @@ impl JavaPlatform {
         }
         result.map_err(|_| BridgeError::unknown("android_callback_failed"))
     }
+
+    fn report_status(&self, payload_json: &str) {
+        let _ = self.call(|env| {
+            let arg = env.new_string(payload_json)?;
+            env.call_method(
+                self.object.as_obj(),
+                "onHostStatusChanged",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(arg.as_ref())],
+            )?;
+            Ok(())
+        });
+    }
 }
 impl CredentialStore for JavaPlatform {
     fn load(&self) -> Result<Option<Zeroizing<String>>, ClientError> {
@@ -155,6 +168,7 @@ impl HostPlatform for JavaPlatform {
 struct ActiveHost {
     environment_id: String,
     stop: CancellationToken,
+    network: Arc<AndroidNetworkControl>,
     task: JoinHandle<Result<(), ErrorCategory>>,
 }
 struct HostState {
@@ -248,6 +262,7 @@ pub extern "system" fn Java_com_styx_host_NativeHost_pair<'local>(
             .status
             .lock()
             .map_err(|_| BridgeError::new("host_state_unavailable"))? = response.clone();
+        platform.report_status(&response.to_string());
         Ok(response)
     })
 }
@@ -292,37 +307,59 @@ pub extern "system" fn Java_com_styx_host_NativeHost_start<'local>(
         // read-only status path; it never repeats a join with an unknown outcome.
         let credentials = host.runtime.block_on(client::resume(platform.as_ref()))?;
         let environment_id = credentials.device_id.as_str().to_owned();
+        let starting = json!({"ok":true,"state":"starting","environment_id":environment_id});
         *host
             .status
             .lock()
-            .map_err(|_| BridgeError::new("host_state_unavailable"))? =
-            json!({"ok":true,"state":"starting","environment_id":environment_id});
+            .map_err(|_| BridgeError::new("host_state_unavailable"))? = starting.clone();
+        platform.report_status(&starting.to_string());
         let status = Arc::clone(&host.status);
         let finished_status = Arc::clone(&host.status);
+        let status_platform = Arc::clone(&platform);
+        let finished_platform = Arc::clone(&platform);
         let report: Arc<dyn Fn(RunStatus) + Send + Sync> = Arc::new(move |state| {
-            if let Ok(mut value) = status.lock() {
-                if let Ok(mut next) = serde_json::to_value(state) {
-                    next["ok"] = Value::Bool(true);
-                    *value = next;
-                }
+            let mut pushed = None;
+            if let Ok(mut value) = status.lock()
+                && let Ok(mut next) = serde_json::to_value(state)
+            {
+                next["ok"] = Value::Bool(true);
+                pushed = Some(next.to_string());
+                *value = next;
+            }
+            if let Some(serialized) = pushed {
+                status_platform.report_status(&serialized);
             }
         });
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
+        let network = Arc::new(AndroidNetworkControl::new());
+        let task_network = Arc::clone(&network);
         let run_platform: Arc<dyn HostPlatform> = platform;
         let task = host.runtime.spawn(async move {
-            let result =
-                android::run(credentials, &files_dir, run_platform, task_stop, report).await;
+            let result = android::run_with_network(
+                credentials,
+                &files_dir,
+                run_platform,
+                task_stop,
+                task_network,
+                report,
+            )
+            .await;
             if let Err(category) = result {
-                if let Ok(mut status) = finished_status.lock() {
-                    if !matches!(
+                let mut pushed = None;
+                if let Ok(mut status) = finished_status.lock()
+                    && !matches!(
                         status.get("state").and_then(Value::as_str),
                         Some("revoked" | "failed")
-                    ) {
-                        status["state"] = json!("failed");
-                        status["code"] = json!("android_host_failed");
-                        status["error_category"] = json!(category);
-                    }
+                    )
+                {
+                    status["state"] = json!("failed");
+                    status["code"] = json!("android_host_failed");
+                    status["error_category"] = json!(category);
+                    pushed = Some(status.to_string());
+                }
+                if let Some(serialized) = pushed {
+                    finished_platform.report_status(&serialized);
                 }
             }
             result
@@ -330,6 +367,7 @@ pub extern "system" fn Java_com_styx_host_NativeHost_start<'local>(
         *active = Some(ActiveHost {
             environment_id: environment_id.clone(),
             stop,
+            network,
             task,
         });
         Ok(json!({"ok":true,"state":"starting","environment_id":environment_id}))
@@ -406,7 +444,39 @@ pub extern "system" fn Java_com_styx_host_NativeHost_forget<'local>(
             .status
             .lock()
             .map_err(|_| BridgeError::new("host_state_unavailable"))? = response.clone();
+        platform.report_status(&response.to_string());
         Ok(response)
+    })
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_styx_host_NativeHost_notifyNetworkChanged(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    force_reconnect: jboolean,
+) -> jstring {
+    export(env, |_| {
+        let Some(host) = HOST.get() else {
+            return Ok(json!({"ok":true,"signaled":false,"state":"stopped"}));
+        };
+        let network = host
+            .active
+            .lock()
+            .map_err(|_| BridgeError::new("host_state_unavailable"))?
+            .as_ref()
+            .filter(|active| !active.task.is_finished())
+            .map(|active| Arc::clone(&active.network));
+        let Some(network) = network else {
+            return Ok(json!({"ok":true,"signaled":false,"state":"stopped"}));
+        };
+        let generation = network.notify_network_changed(force_reconnect != 0);
+        Ok(json!({
+            "ok": true,
+            "signaled": true,
+            "force_reconnect": force_reconnect != 0,
+            "network_generation": generation,
+        }))
     })
 }
 

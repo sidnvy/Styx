@@ -12,6 +12,8 @@ pub(super) fn is_public_android_tool(name: &str) -> bool {
             | "android_observe"
             | "android_act"
             | "android_run_steps"
+            | "android_request_intervention"
+            | "android_intervention_status"
     )
 }
 

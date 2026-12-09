@@ -8,4 +8,5 @@ object NativeHost {
     @JvmStatic external fun stop(): String
     @JvmStatic external fun forget(platform: AndroidPlatform): String
     @JvmStatic external fun status(): String
+    @JvmStatic external fun notifyNetworkChanged(forceReconnect: Boolean): String
 }

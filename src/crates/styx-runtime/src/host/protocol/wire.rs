@@ -339,20 +339,71 @@ impl AndroidCommand {
     pub fn capability(&self) -> Result<styx_contracts::capability::CapabilityId, ErrorCategory> {
         use styx_contracts::capability::CapabilityId;
         match self.name.as_str() {
-            "android_list_displays" => Ok(CapabilityId::AndroidObserve),
-            "android_observe" => Ok(CapabilityId::AndroidObserve),
-            "android_create_display" | "android_destroy_display" | "android_launch_app" => {
-                Ok(CapabilityId::AndroidAct)
+            "android_list_displays" | "android_observe" | "android_intervention_status" => {
+                Ok(CapabilityId::AndroidObserve)
             }
-            "android_act" => Ok(CapabilityId::AndroidAct),
+            "android_create_display"
+            | "android_destroy_display"
+            | "android_launch_app"
+            | "android_act"
+            | "android_request_intervention" => Ok(CapabilityId::AndroidAct),
             "android_run_steps" => Ok(CapabilityId::AndroidRunSteps),
             _ => Err(ErrorCategory::CapabilityUnsupported),
         }
+    }
+    pub fn allows_locked_device(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "android_request_intervention" | "android_intervention_status"
+        )
     }
     pub fn validate(&self) -> Result<(), ErrorCategory> {
         self.capability()?;
         if self.arguments.keys().any(|key| key.starts_with("__")) {
             return Err(ErrorCategory::InvalidRequest);
+        }
+        match self.name.as_str() {
+            "android_request_intervention" => {
+                self.arguments
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 240)
+                    .ok_or(ErrorCategory::InvalidRequest)?;
+                if let Some(d) = self.arguments.get("display_id")
+                    && d.as_u64().is_none()
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+                if let Some(pkg) = self.arguments.get("package_name")
+                    && !pkg.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+                if let Some(w) = self.arguments.get("wait_seconds")
+                    && !w.as_u64().is_some_and(|secs| secs <= 25)
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+            }
+            "android_intervention_status" => {
+                if let Some(id) = self.arguments.get("intervention_id")
+                    && !id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+                if let Some(act) = self.arguments.get("action")
+                    && !act.as_str().is_some_and(|s| matches!(s, "status" | "cancel"))
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+                if let Some(w) = self.arguments.get("wait_seconds")
+                    && !w.as_u64().is_some_and(|secs| secs <= 25)
+                {
+                    return Err(ErrorCategory::InvalidRequest);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

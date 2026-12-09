@@ -62,6 +62,8 @@ struct FakeAndroid {
     actions: AtomicUsize,
     observations: AtomicUsize,
     accessibility: AtomicBool,
+    device_locked: AtomicBool,
+    intervention: Mutex<Option<Value>>,
     delay_next_action: AtomicBool,
     block_next_action: AtomicBool,
     action_blocked: AtomicBool,
@@ -75,6 +77,8 @@ impl FakeAndroid {
             actions: AtomicUsize::new(0),
             observations: AtomicUsize::new(0),
             accessibility: AtomicBool::new(true),
+            device_locked: AtomicBool::new(false),
+            intervention: Mutex::new(None),
             delay_next_action: AtomicBool::new(false),
             block_next_action: AtomicBool::new(false),
             action_blocked: AtomicBool::new(false),
@@ -87,9 +91,10 @@ impl FakeAndroid {
 impl AndroidPlatform for FakeAndroid {
     fn execute(&self, name: &str, arguments: Value) -> Result<Value, ErrorCategory> {
         match name {
-            "status" => Ok(
-                json!({"accessibility":self.accessibility.load(Ordering::SeqCst),"device_locked":false}),
-            ),
+            "status" => Ok(json!({
+                "accessibility": self.accessibility.load(Ordering::SeqCst),
+                "device_locked": self.device_locked.load(Ordering::SeqCst),
+            })),
             "clear" => {
                 self.clears.fetch_add(1, Ordering::SeqCst);
                 *self.released.lock().unwrap() = true;
@@ -166,6 +171,26 @@ impl AndroidPlatform for FakeAndroid {
                     );
                 }
                 Ok(json!({"ok":true}))
+            }
+            "android_request_intervention" => {
+                let rec = json!({
+                    "ok": true,
+                    "intervention_id": "int-1",
+                    "status": "pending",
+                    "display_id": arguments.get("display_id").and_then(Value::as_u64).unwrap_or(0),
+                    "reason": arguments["reason"],
+                });
+                *self.intervention.lock().unwrap() = Some(rec.clone());
+                Ok(rec)
+            }
+            "android_intervention_status" => {
+                let act = arguments.get("action").and_then(Value::as_str).unwrap_or("status");
+                let mut slot = self.intervention.lock().unwrap();
+                if act == "cancel" {
+                    slot.take();
+                    return Ok(json!({"ok": true, "status": "cancelled"}));
+                }
+                Ok(slot.clone().unwrap_or_else(|| json!({"ok": true, "status": "none"})))
             }
             _ => Err(ErrorCategory::InvalidRequest),
         }
@@ -652,17 +677,59 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
     let run_reporter = reporter.clone();
     let host_stop = CancellationToken::new();
     let run_stop = host_stop.clone();
+    let net_control = Arc::new(AndroidNetworkControl::new());
+    let run_network = net_control.clone();
     let host = tokio::spawn(async move {
-        run(
+        run_with_network(
             credentials,
             &files_dir,
             platform_run,
             run_stop,
+            run_network,
             run_reporter,
         )
         .await
     });
     wait_android(&relay, &device).await;
+
+    let before_cut = relay.inner.state.lock().unwrap().entries.get(&device).cloned().unwrap();
+    assert_eq!(net_control.notify_network_changed(true), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let next = relay.inner.state.lock().unwrap().entries.get(&device).cloned();
+            if let Some(next) = next
+                && next.transport_generation != before_cut.transport_generation
+                && next.live.load(Ordering::Acquire)
+            {
+                assert_eq!(next.host_generation, before_cut.host_generation);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("forced network cutover reconnects immediately");
+    wait_android(&relay, &device).await;
+
+    platform.device_locked.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mcp.call_tool(call("android_observe", json!({"environment_id":device}))).await.unwrap().is_error,
+        Some(true)
+    );
+    let req_int = data(mcp.call_tool(call(
+        "android_request_intervention",
+        json!({"environment_id":device,"display_id":7,"reason":"Complete CAPTCHA"}),
+    )).await.unwrap());
+    assert_eq!(req_int["status"], "pending");
+    let st_int = data(mcp.call_tool(call(
+        "android_intervention_status",
+        json!({"environment_id":device,"action":"status"}),
+    )).await.unwrap());
+    assert_eq!(st_int["intervention_id"], "int-1");
+    let cl_int = data(mcp.call_tool(call(
+        "android_intervention_status",
+        json!({"environment_id":device,"action":"cancel"}),
+    )).await.unwrap());
+    assert_eq!(cl_int["status"], "cancelled");
+    platform.device_locked.store(false, Ordering::SeqCst);
     let resumed = mcp
         .call_tool(call("android_observe", json!({"environment_id":device})))
         .await
@@ -781,6 +848,27 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
     assert!(stopped.blocking_jobs_joined);
     assert!(!stopped.worker_failure_observed);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn turbulence_errors_and_backoff_schedule_behave_as_expected() {
+    for code in [408, 409, 425, 429, 500, 502, 503, 504] {
+        let e = ConnectFailure::from(LinkError::UpgradeStatus(code));
+        assert!(e.retryable && !e.revoked && e.code == "gateway_wss_unavailable");
+    }
+    for e in [
+        ConnectFailure::from(LinkError::UpgradeStatus(302)),
+        ConnectFailure::from(LinkError::HandshakeRejected),
+        ConnectFailure::from(LinkError::Tls(TlsError::HandshakeRejected)),
+        ConnectFailure::from(LinkError::Tls(TlsError::HandshakeIo(std::io::ErrorKind::ConnectionReset))),
+    ] {
+        assert!(e.retryable && !e.revoked);
+    }
+    assert!(!ConnectFailure::from(LinkError::Tls(TlsError::PinMismatch)).retryable);
+    assert_eq!(compute_backoff_ms(1, 0), 500);
+    assert_eq!(compute_backoff_ms(6, 0), 15_000);
+    assert_eq!(compute_backoff_ms(99, 0), 15_000);
+    assert!(compute_backoff_ms(1, 255) < 750);
 }
 
 #[test]

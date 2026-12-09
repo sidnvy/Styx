@@ -5,18 +5,18 @@ fn args(v: Value) -> Option<Map<String, Value>> {
 }
 #[test]
 fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
-    assert_eq!(PUBLIC.len(), 42);
+    assert_eq!(PUBLIC.len(), 44);
     for name in ["list_apps", "list_windows", "click", "press_key", "scroll"] {
         assert!(!PUBLIC.iter().any(|tool| tool.name == name));
     }
     assert_eq!(PUBLIC[0].name, "exec_command");
     assert_eq!(PUBLIC[1].name, "write_stdin");
-    assert_eq!(PUBLIC.last().unwrap().name, "android_run_steps");
+    assert_eq!(PUBLIC.last().unwrap().name, "android_intervention_status");
     let display_tools: Vec<_> = PUBLIC
         .iter()
         .filter(|tool| tool.name.starts_with("android_"))
         .collect();
-    assert_eq!(display_tools.len(), 7);
+    assert_eq!(display_tools.len(), 9);
     let list = display_tools
         .iter()
         .find(|tool| tool.name == "android_list_displays")
@@ -75,12 +75,26 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         "android_observe",
         "android_act",
         "android_run_steps",
+        "android_request_intervention",
     ] {
         let tool = display_tools.iter().find(|tool| tool.name == name).unwrap();
         let schema = serde_json::to_value(tool).unwrap();
         let props = &schema["inputSchema"]["properties"];
         assert_eq!(props["display_id"]["minimum"], 0);
     }
+    let req_int = serde_json::to_value(
+        display_tools.iter().find(|t| t.name == "android_request_intervention").unwrap(),
+    ).unwrap();
+    let req_v = jsonschema::validator_for(&req_int["inputSchema"]).unwrap();
+    assert!(req_v.is_valid(&json!({"reason": "Complete CAPTCHA", "display_id": 7, "wait_seconds": 10})));
+    assert!(!req_v.is_valid(&json!({})));
+    assert!(!req_v.is_valid(&json!({"reason": "x", "wait_seconds": 60})));
+    let st_int = serde_json::to_value(
+        display_tools.iter().find(|t| t.name == "android_intervention_status").unwrap(),
+    ).unwrap();
+    let st_v = jsonschema::validator_for(&st_int["inputSchema"]).unwrap();
+    assert!(st_v.is_valid(&json!({"action": "status", "wait_seconds": 5})));
+    assert!(!st_v.is_valid(&json!({"action": "unknown"})));
 
     assert!(
         ExecArgs::parse(args(
