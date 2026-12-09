@@ -250,6 +250,7 @@ class HostService : Service() {
         if (sig != lastNotificationSignature) {
             lastNotificationSignature = sig
             notifManager.notify(NOTIFICATION_ID, buildLiveNotification(snap))
+            StyxTileService.requestRefresh(this)
         }
 
         val pending = snap.activeIntervention?.takeIf { it.status == "pending" }

@@ -8,7 +8,11 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
 import android.text.TextUtils
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -79,7 +83,11 @@ class VirtualDisplayCanvasView(
     private val emptyStateContainer: LinearLayout
     private val emptyTitleView: TextView
     private val emptyDetailView: TextView
+    private val inputBar: LinearLayout
+    private val textInput: EditText
     private val navRow: LinearLayout
+    private lateinit var typeToggleBtn: Button
+    private var inputBarVisible = false
 
     private var onBackAction: (() -> Unit)? = null
     private var onResolvedCallback: (() -> Unit)? = null
@@ -226,6 +234,50 @@ class VirtualDisplayCanvasView(
             bottomMargin = dp(10)
         })
 
+        // Inline keyboard input bridge (for OTP, search, passwords, CJK text into virtual screen)
+        inputBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = boxBg(Color.parseColor("#141923"), Color.parseColor("#2B3445"), dp(12))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            visibility = View.GONE
+        }
+        textInput = EditText(context).apply {
+            hint = "Type into virtual screen…"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.parseColor("#F9FAFB"))
+            textSize = 13.5f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            background = null
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                    sendTypedText(submit = true)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        inputBar.addView(textInput, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        val delBtn = smallButton("⌫", Color.parseColor("#1F2430"), Color.parseColor("#E5E7EB")) {
+            sendNavKey("Backspace", KeyEvent.KEYCODE_DEL)
+        }
+        val enterBtn = smallButton("↵", Color.parseColor("#1F2430"), Color.parseColor("#E5E7EB")) {
+            sendNavKey("Enter", KeyEvent.KEYCODE_ENTER)
+        }
+        val sendBtn = smallButton("Send", Color.parseColor("#22C55E"), Color.parseColor("#052E16")) {
+            sendTypedText(submit = false)
+        }
+        inputBar.addView(delBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        inputBar.addView(enterBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
+        inputBar.addView(sendBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(34)))
+        addView(inputBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
         // Navigation bar
         navRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -235,7 +287,6 @@ class VirtualDisplayCanvasView(
         val navItems = listOf(
             "Back" to KeyEvent.KEYCODE_BACK,
             "Home" to KeyEvent.KEYCODE_HOME,
-            "Recents" to KeyEvent.KEYCODE_APP_SWITCH,
         )
         for ((idx, pair) in navItems.withIndex()) {
             val btn = smallButton(pair.first, Color.parseColor("#181C26"), Color.parseColor("#E5E7EB")) {
@@ -245,6 +296,10 @@ class VirtualDisplayCanvasView(
                 if (idx > 0) marginStart = dp(8)
             })
         }
+        typeToggleBtn = smallButton("Type", Color.parseColor("#181C26"), Color.parseColor("#E5E7EB")) {
+            toggleInputBar(!inputBarVisible)
+        }
+        navRow.addView(typeToggleBtn, LayoutParams(0, dp(40), 1f).apply { marginStart = dp(8) })
         val resyncBtn = smallButton("Re-sync", Color.parseColor("#181C26"), Color.parseColor("#9CA3AF")) {
             val id = boundDisplayId
             if (id > 0) {
@@ -370,6 +425,7 @@ class VirtualDisplayCanvasView(
         screenImage.setImageDrawable(null)
         liveSurfaceView.visibility = View.GONE
         screenImage.visibility = View.GONE
+        toggleInputBar(false)
         navRow.visibility = View.GONE
         emptyStateContainer.visibility = View.VISIBLE
         titleView.text = "Virtual Glass Window"
@@ -685,6 +741,57 @@ class VirtualDisplayCanvasView(
             }
         }
         return trackingTouch
+    }
+
+    private fun toggleInputBar(show: Boolean) {
+        inputBarVisible = show
+        inputBar.visibility = if (show) View.VISIBLE else View.GONE
+        typeToggleBtn.background = boxBg(
+            if (show) Color.parseColor("#132A1E") else Color.parseColor("#181C26"),
+            if (show) Color.parseColor("#4ADE80") else Color.parseColor("#2E3646"),
+            dp(10),
+        )
+        typeToggleBtn.setTextColor(if (show) Color.parseColor("#4ADE80") else Color.parseColor("#E5E7EB"))
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        if (show) {
+            textInput.requestFocus()
+            main.post { imm?.showSoftInput(textInput, InputMethodManager.SHOW_IMPLICIT) }
+        } else {
+            imm?.hideSoftInputFromWindow(textInput.windowToken, 0)
+        }
+    }
+
+    private fun sendTypedText(submit: Boolean) {
+        val targetDisplayId = boundDisplayId
+        if (targetDisplayId <= 0) return
+        val content = textInput.text?.toString().orEmpty()
+        if (content.isEmpty()) {
+            if (submit) sendNavKey("Enter", KeyEvent.KEYCODE_ENTER)
+            return
+        }
+        textInput.setText("")
+        inputWorker.execute {
+            val svc = StyxAccessibilityService.instance
+            val ok = if (svc != null) {
+                svc.injectViewerText(targetDisplayId, content, submit)
+            } else {
+                val r = VDisplayClient.injectText(targetDisplayId, content).optBoolean("ok", false)
+                if (r && submit) VDisplayClient.injectKey(targetDisplayId, KeyEvent.KEYCODE_ENTER)
+                r
+            }
+            main.post {
+                if (active.get()) {
+                    subtitleView.text = if (ok) {
+                        "${nativeWidth}×${nativeHeight} · ${if (liveSurfaceAttached.get()) "60fps zero-copy live" else "Snapshot"} · Text sent"
+                    } else {
+                        "${nativeWidth}×${nativeHeight} · Tap an input field in the virtual screen first"
+                    }
+                }
+            }
+            if (!liveSurfaceAttached.get()) {
+                main.postDelayed({ requestFrame() }, 120L)
+            }
+        }
     }
 
     private fun sendNavKey(label: String, keyCode: Int) {

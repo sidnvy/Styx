@@ -25,5 +25,10 @@ object VDisplayProtocol {
         KeyEvent.KEYCODE_HOME,
         KeyEvent.KEYCODE_BACK,
         KeyEvent.KEYCODE_APP_SWITCH,
+        KeyEvent.KEYCODE_DEL,
+        KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_TAB,
+        KeyEvent.KEYCODE_SPACE,
+        KeyEvent.KEYCODE_ESCAPE,
     )
 }

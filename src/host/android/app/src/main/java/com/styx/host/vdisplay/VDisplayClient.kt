@@ -134,6 +134,13 @@ object VDisplayClient {
         return transact("inject_key", params).first
     }
 
+    fun injectText(displayId: Int, text: String): JSONObject {
+        val params = JSONObject()
+            .put("display_id", displayId)
+            .put("text", text)
+        return transact("inject_text", params).first
+    }
+
     fun injectTouch(
         displayId: Int,
         x: Float,

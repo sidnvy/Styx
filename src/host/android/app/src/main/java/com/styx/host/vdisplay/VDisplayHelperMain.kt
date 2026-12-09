@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.display.VirtualDisplayConfig
 import android.hardware.input.InputManager
+import android.media.Image
 import android.media.ImageReader
 import android.os.Binder
 import android.os.Bundle
@@ -75,7 +76,7 @@ object VDisplayHelperMain {
         val virtualDisplay: VirtualDisplay,
         val imageReader: ImageReader,
         val frameLock: Object = Object(),
-        var latestBitmap: Bitmap? = null,
+        var latestImage: Image? = null,
         var frameSeq: Long = 0L,
         val surfaceLock: Any = Any(),
         var attachedSurface: Surface? = null,
@@ -386,6 +387,7 @@ object VDisplayHelperMain {
                 "launch_app" -> launchApp(params) to null
                 "capture_display" -> captureDisplay(params)
                 "inject_key" -> injectKey(params) to null
+                "inject_text" -> injectText(params) to null
                 "inject_touch" -> injectTouch(params) to null
                 else -> failure("unsupported_method", "Unknown helper method: $method") to null
             }
@@ -417,33 +419,17 @@ object VDisplayHelperMain {
                 )
             }
 
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            // Retain only the latest gralloc Image handle (zero CPU pixel copy / zero Bitmap allocation while idle).
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4)
             val holder = arrayOfNulls<ManagedDisplay>(1)
             reader.setOnImageAvailableListener({ r ->
                 val managed = holder[0] ?: return@setOnImageAvailableListener
-                val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                image.use { img ->
-                    val plane = img.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
-                    val bmpWidth = if (pixelStride > 0) width + rowPadding / pixelStride else width
-                    val raw = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888)
-                    raw.copyPixelsFromBuffer(buffer)
-                    val frame = if (bmpWidth != width) {
-                        val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
-                        raw.recycle()
-                        cropped
-                    } else {
-                        raw
-                    }
-                    synchronized(managed.frameLock) {
-                        managed.latestBitmap?.recycle()
-                        managed.latestBitmap = frame
-                        managed.frameSeq += 1L
-                        managed.frameLock.notifyAll()
-                    }
+                val fresh = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                synchronized(managed.frameLock) {
+                    runCatching { managed.latestImage?.close() }
+                    managed.latestImage = fresh
+                    managed.frameSeq += 1L
+                    managed.frameLock.notifyAll()
                 }
             }, captureHandler)
 
@@ -664,12 +650,12 @@ object VDisplayHelperMain {
             runCatching { managed.attachedSurface?.release() }
             managed.attachedSurface = null
         }
+        synchronized(managed.frameLock) {
+            runCatching { managed.latestImage?.close() }
+            managed.latestImage = null
+        }
         runCatching { managed.virtualDisplay.release() }
         runCatching { managed.imageReader.close() }
-        synchronized(managed.frameLock) {
-            managed.latestBitmap?.recycle()
-            managed.latestBitmap = null
-        }
     }
 
     private fun cleanupAllDisplays() {
@@ -793,12 +779,12 @@ object VDisplayHelperMain {
             val seqBefore = synchronized(managed.frameLock) { managed.frameSeq }
             val deadline = SystemClock.elapsedRealtime() + if (hadLiveSurface) 220L else 350L
             synchronized(managed.frameLock) {
-                while (managed.latestBitmap == null || (hadLiveSurface && managed.frameSeq == seqBefore)) {
+                while (managed.latestImage == null || (hadLiveSurface && managed.frameSeq == seqBefore)) {
                     val remaining = deadline - SystemClock.elapsedRealtime()
                     if (remaining <= 0) break
                     managed.frameLock.wait(remaining)
                 }
-                copy = managed.latestBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                copy = managed.latestImage?.let { img -> copyImageToBitmap(img, managed.width, managed.height) }
             }
         } finally {
             if (hadLiveSurface) {
@@ -841,6 +827,68 @@ object VDisplayHelperMain {
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun copyImageToBitmap(img: Image, width: Int, height: Int): Bitmap? = runCatching {
+        val plane = img.planes[0]
+        val buffer = plane.buffer
+        buffer.rewind()
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * width
+        val bmpWidth = if (pixelStride > 0) width + rowPadding / pixelStride else width
+        val raw = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888)
+        raw.copyPixelsFromBuffer(buffer)
+        if (bmpWidth != width) {
+            val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+            raw.recycle()
+            cropped
+        } else {
+            raw
+        }
+    }.getOrNull()
+
+    private fun injectText(params: JSONObject): JSONObject {
+        val displayId = params.optInt("display_id", -1)
+        val text = params.optString("text", "")
+        if (displayId < 0) {
+            return failure("invalid_arguments", "display_id must be nonnegative.")
+        }
+        if (text.isEmpty() || text.length > 512) {
+            return failure("invalid_arguments", "text must be 1..512 characters.")
+        }
+        val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = kcm.getEvents(text.toCharArray())
+        if (events == null || events.isEmpty()) {
+            return failure("unsupported_characters", "KeyCharacterMap cannot synthesize non-ASCII characters directly.")
+        }
+        val baseTime = SystemClock.uptimeMillis()
+        var injected = 0
+        for ((idx, ev) in events.withIndex()) {
+            val ts = baseTime + idx * 4L
+            val timed = KeyEvent(
+                ts,
+                ts,
+                ev.action,
+                ev.keyCode,
+                ev.repeatCount,
+                ev.metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                ev.scanCode,
+                ev.flags,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+            setEventDisplayId(timed, displayId)
+            if (!injectInputEvent(timed)) {
+                return failure(
+                    "action_not_performed",
+                    "InputManager rejected key injection while typing on display $displayId.",
+                    uncertain = injected > 0,
+                )
+            }
+            injected++
+        }
+        return JSONObject().put("ok", true).put("performed", true).put("events", injected)
     }
 
     private fun injectKey(params: JSONObject): JSONObject {

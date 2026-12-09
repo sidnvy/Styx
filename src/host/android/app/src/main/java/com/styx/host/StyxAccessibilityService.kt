@@ -738,6 +738,77 @@ class StyxAccessibilityService : AccessibilityService() {
         return okResult
     }
 
+    fun injectViewerText(displayId: Int, text: String, submit: Boolean = false): Boolean {
+        if (text.isEmpty()) {
+            return if (submit) injectViewerNav(displayId, KeyEvent.KEYCODE_ENTER) else false
+        }
+        var applied = false
+        val isAscii = text.all { it.code in 0x20..0x7E }
+
+        // 1. Try focused editable AccessibilityNodeInfo on the target display (supports full Unicode / CJK / passwords).
+        val focused = findFocusedEditableNode(displayId)
+        if (focused != null) {
+            try {
+                val existing = if (focused.isPassword) "" else (focused.text?.toString().orEmpty())
+                val hint = focused.hintText?.toString().orEmpty()
+                val base = if (existing.isNotEmpty() && existing == hint) "" else existing
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, base + text)
+                }
+                applied = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } finally {
+                focused.recycle()
+            }
+        }
+
+        // 2. Fallback for Flutter / Weex2 / Canvas inputs where Accessibility doesn't expose isEditable.
+        if (!applied && isAscii && displayId != Display.DEFAULT_DISPLAY && VDisplayClient.isConnected) {
+            applied = VDisplayClient.injectText(displayId, text).optBoolean("ok", false)
+        }
+
+        if (applied && submit) {
+            injectViewerNav(displayId, KeyEvent.KEYCODE_ENTER)
+        }
+        return applied
+    }
+
+    private fun findFocusedEditableNode(displayId: Int): AccessibilityNodeInfo? {
+        val windows = runCatching { windowsOnAllDisplays?.get(displayId) }.getOrNull().orEmpty()
+        for (w in windows) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = w.root ?: continue
+            try {
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null) {
+                    if (focused.isEditable) return focused
+                    focused.recycle()
+                }
+                val fallback = findFirstEditableNode(root, depth = 0)
+                if (fallback != null) return fallback
+            } finally {
+                root.recycle()
+            }
+        }
+        return null
+    }
+
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (depth > 18) return null
+        if (node.isEditable && node.isFocused && node.isVisibleToUser) {
+            return AccessibilityNodeInfo.obtain(node)
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            try {
+                val found = findFirstEditableNode(child, depth + 1)
+                if (found != null) return found
+            } finally {
+                child.recycle()
+            }
+        }
+        return null
+    }
+
     fun injectViewerNav(displayId: Int, keyCode: Int): Boolean {
         if (displayId != Display.DEFAULT_DISPLAY) {
             if (!VDisplayClient.isConnected) return false
