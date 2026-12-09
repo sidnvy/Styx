@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.graphics.Point
 import android.graphics.Bitmap
@@ -130,6 +131,11 @@ class StyxAccessibilityService : AccessibilityService() {
             }
         }
     }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        pillOverlay?.onDisplayMetricsChanged()
+    }
+
     override fun onInterrupt() { clearObservation() }
     override fun onDestroy() {
         if (instance === this) {

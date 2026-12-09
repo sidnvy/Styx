@@ -1,13 +1,19 @@
 package com.styx.host
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -15,27 +21,49 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.max
+import kotlin.math.min
 
 class DynamicPillOverlay(private val service: AccessibilityService) {
+    private val main = Handler(Looper.getMainLooper())
+    private val dm = service.getSystemService(DisplayManager::class.java)
     private val uiContext = runCatching {
-        val dm = service.getSystemService(android.hardware.display.DisplayManager::class.java)
-        val mainDisplay = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        val mainDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         if (mainDisplay != null) service.createDisplayContext(mainDisplay) else service
     }.getOrDefault(service)
     private val wm = uiContext.getSystemService(WindowManager::class.java)
+
     private var touchWatcherView: View? = null
     private var pillContainer: LinearLayout? = null
+    private var pillLp: WindowManager.LayoutParams? = null
+    private var edgeGlowView: View? = null
+    private var edgeGlowAnimator: ObjectAnimator? = null
     private lateinit var dotView: View
     private lateinit var labelView: TextView
     private lateinit var actionView: TextView
     private var attached = false
     private var pillAdded = false
+    private var displayListenerRegistered = false
 
     private val stateListener: (HostRuntimeState.Snapshot) -> Unit = { render(it) }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && attached) {
+                main.post { onDisplayMetricsChanged() }
+            }
+        }
+    }
 
     fun attach() {
         if (attached) return
         attached = true
+        runCatching {
+            dm?.registerDisplayListener(displayListener, main)
+            displayListenerRegistered = true
+        }
         HostRuntimeState.addListener(notifyImmediately = true, stateListener)
     }
 
@@ -43,8 +71,54 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
         if (!attached) return
         attached = false
         HostRuntimeState.removeListener(stateListener)
+        if (displayListenerRegistered) {
+            displayListenerRegistered = false
+            runCatching { dm?.unregisterDisplayListener(displayListener) }
+        }
+        removeEdgeGlow()
         removePillView()
         removeTouchWatcher()
+    }
+
+    fun onDisplayMetricsChanged() {
+        if (!attached) return
+        updatePillLayoutGeometry()
+        if (edgeGlowView != null) {
+            // Re-apply edge glow bounds on Fold outer/inner transition or rotation.
+            removeEdgeGlow()
+            ensureEdgeGlow(true)
+        }
+    }
+
+    private fun computeTopSafeOffsetPx(): Int {
+        return runCatching {
+            val insets = wm.currentWindowMetrics.windowInsets
+            val statusTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            val cutoutTop = insets.displayCutout?.safeInsetTop ?: 0
+            max(statusTop, cutoutTop) + dp(6)
+        }.getOrDefault(dp(34))
+    }
+
+    private fun computeLabelMaxWidthPx(): Int {
+        val screenW = runCatching { wm.currentWindowMetrics.bounds.width() }
+            .getOrDefault(uiContext.resources.displayMetrics.widthPixels)
+            .coerceAtLeast(dp(240))
+        val targetMax = min((screenW * 0.86f).toInt(), dp(390))
+        return (targetMax - dp(116)).coerceAtLeast(dp(110))
+    }
+
+    private fun updatePillLayoutGeometry() {
+        val box = pillContainer ?: return
+        val lp = pillLp ?: return
+        if (!pillAdded) return
+        val newY = computeTopSafeOffsetPx()
+        if (lp.y != newY) {
+            lp.y = newY
+            runCatching { wm.updateViewLayout(box, lp) }
+        }
+        if (::labelView.isInitialized) {
+            labelView.maxWidth = computeLabelMaxWidthPx()
+        }
     }
 
     private fun ensureTouchWatcher(shouldWatch: Boolean) {
@@ -80,6 +154,51 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
         runCatching { wm.removeView(v) }
     }
 
+    private fun ensureEdgeGlow(shouldShow: Boolean) {
+        if (!shouldShow) { removeEdgeGlow(); return }
+        if (edgeGlowView != null) return
+        val glow = View(uiContext).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(3), Color.parseColor("#B84ADE80"))
+            }
+            alpha = 0.72f
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "StyxCoPilotEdgeGlow"
+        }
+        runCatching {
+            wm.addView(glow, lp)
+            edgeGlowView = glow
+            edgeGlowAnimator = ObjectAnimator.ofFloat(glow, View.ALPHA, 0.38f, 0.85f).apply {
+                duration = 1100L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                start()
+            }
+        }
+    }
+
+    private fun removeEdgeGlow() {
+        edgeGlowAnimator?.cancel()
+        edgeGlowAnimator = null
+        val v = edgeGlowView ?: return
+        edgeGlowView = null
+        runCatching { wm.removeView(v) }
+    }
+
     private fun ensurePillView(): LinearLayout? {
         pillContainer?.let { if (pillAdded) return it }
         val dot = View(uiContext).apply { background = circle(Color.parseColor("#4ADE80")) }
@@ -107,9 +226,6 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
             addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
             addView(chip)
         }
-        val topInset = runCatching {
-            wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-        }.getOrDefault(dp(28))
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -120,13 +236,13 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = topInset + dp(6)
+            y = computeTopSafeOffsetPx()
             title = "StyxDynamicPill"
         }
         return runCatching {
             wm.addView(box, lp)
             dotView = dot; labelView = label; actionView = chip
-            pillContainer = box; pillAdded = true
+            pillContainer = box; pillLp = lp; pillAdded = true
             box
         }.getOrNull()
     }
@@ -134,6 +250,7 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
     private fun removePillView() {
         val v = pillContainer
         pillContainer = null
+        pillLp = null
         pillAdded = false
         if (v != null) runCatching { wm.removeView(v) }
     }
@@ -151,12 +268,15 @@ class DynamicPillOverlay(private val service: AccessibilityService) {
         val blockedMain = online && snap.mainScreenPausedManual &&
             snap.lastMainBlockedElapsedMs > 0L && (now - snap.lastMainBlockedElapsedMs) <= 10_000L
 
+        // Edge glow only while AI is actively guiding physical Display 0 (vanishes instantly on user touch or pause)
+        ensureEdgeGlow(mainGuiding && !preempted && !snap.mainScreenPausedManual && pendingInt == null)
+
         if (pendingInt == null && !mainGuiding && !preempted && !blockedMain) {
             removePillView()
             return
         }
         val box = ensurePillView() ?: return
-        labelView.maxWidth = ((uiContext.resources.displayMetrics.widthPixels * 0.88f).toInt() - dp(116)).coerceAtLeast(dp(120))
+        updatePillLayoutGeometry()
 
         when {
             pendingInt != null -> {
