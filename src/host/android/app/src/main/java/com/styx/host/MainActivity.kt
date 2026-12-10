@@ -31,6 +31,8 @@ import com.styx.host.ui.StyxTheme
 import com.styx.host.ui.StyxUiState
 import com.styx.host.ui.VirtualDisplayInfo
 import com.styx.host.vdisplay.VDisplayClient
+import com.styx.host.vdisplay.selfheal.AdbPairingNotification
+import com.styx.host.vdisplay.selfheal.VDisplaySelfHealCoordinator
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -234,6 +236,7 @@ class MainActivity : ComponentActivity(), StyxActions {
                 val batReady = perms.optBoolean("ignoring_battery_optimizations", false)
                 val accReady = AccessibilityToggle.isAccessibilityEnabled(applicationContext)
                 val hasWriteSecure = AccessibilityToggle.hasWriteSecureSettings(applicationContext)
+                val selfHealPaired = VDisplaySelfHealCoordinator.get(applicationContext).isPaired()
                 val dm = getSystemService(DisplayManager::class.java)
 
                 runOnUiThread {
@@ -262,6 +265,7 @@ class MainActivity : ComponentActivity(), StyxActions {
                         accessibilityEnabled = accReady,
                         hasWriteSecureSettings = hasWriteSecure,
                         helperConnected = helperReady,
+                        adbSelfHealPaired = selfHealPaired,
                         notificationsAllowed = hasNotificationPermission(),
                         batteryUnrestricted = batReady,
                         virtualDisplays = vds,
@@ -436,6 +440,39 @@ class MainActivity : ComponentActivity(), StyxActions {
 
     override fun onOpenBatterySettings() {
         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
+
+    override fun onStartAdbPairing() {
+        if (checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED) {
+            runCatching { requestPermissions(arrayOf("android.permission.ACCESS_LOCAL_NETWORK"), 2) }
+        }
+        AdbPairingNotification.startPairingSession(applicationContext)
+        Toast.makeText(
+            this,
+            "Open Wireless debugging → Pair with pairing code, then enter the code in the notification.",
+            Toast.LENGTH_LONG,
+        ).show()
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
+    override fun onTriggerVDisplayRecovery() {
+        Toast.makeText(this, "Attempting zero-PC Tier 2 recovery…", Toast.LENGTH_SHORT).show()
+        worker.execute {
+            val res = VDisplaySelfHealCoordinator.get(applicationContext).recoverBlocking("manual_ui")
+            runOnUiThread {
+                val msg = if (res.ok) {
+                    "Tier 2 Helper online (port ${res.port})"
+                } else {
+                    "Recovery: ${res.code}${if (res.detail.isNotBlank()) " (${res.detail})" else ""}"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                refreshPlatformFacts(syncNative = false)
+            }
+        }
     }
 
     override fun onCopy(label: String, value: String) {

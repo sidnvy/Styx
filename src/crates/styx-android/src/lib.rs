@@ -5,7 +5,7 @@
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString, JValue},
-    sys::{jboolean, jstring},
+    sys::{jboolean, jint, jstring},
 };
 use serde_json::{Value, json};
 use std::{
@@ -487,4 +487,111 @@ pub extern "system" fn Java_com_styx_host_NativeHost_status(
     _class: JClass<'_>,
 ) -> jstring {
     export(env, |_| public_status())
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_styx_host_NativeHost_adbGenerateIdentity(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    export(env, |_| {
+        let identity = styx_runtime::android::adb_tls::identity::AdbClientIdentity::generate()
+            .map_err(|_| BridgeError::new("adb_identity_generate_failed"))?;
+        Ok(json!({
+            "ok": true,
+            "pkcs8_pem": identity.pkcs8_pem(),
+            "android_public_key": identity.android_public_key(),
+        }))
+    })
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_styx_host_NativeHost_adbPair<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    port: jint,
+    pairing_code: JString<'local>,
+    pkcs8_pem: JString<'local>,
+) -> jstring {
+    export(env, |env| {
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| BridgeError::new("adb_invalid_port"))?;
+        let code: String = env
+            .get_string(&pairing_code)
+            .map_err(|_| BridgeError::new("adb_invalid_pairing_code"))?
+            .into();
+        let pem = Zeroizing::new(String::from(
+            env.get_string(&pkcs8_pem)
+                .map_err(|_| BridgeError::new("adb_invalid_identity"))?,
+        ));
+        let identity =
+            styx_runtime::android::adb_tls::identity::AdbClientIdentity::from_pkcs8_pem(&pem)
+                .map_err(|_| BridgeError::new("adb_invalid_identity"))?;
+        let outcome = host().runtime.block_on(
+            styx_runtime::android::adb_tls::pairing::pair_loopback_device(port, &code, &identity),
+        );
+        match outcome {
+            Ok(()) => Ok(json!({
+                "ok": true,
+                "android_public_key": identity.android_public_key(),
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error": {
+                    "code": "adb_pairing_failed",
+                    "detail": err.to_string(),
+                    "uncertain": false,
+                }
+            })),
+        }
+    })
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_styx_host_NativeHost_adbBootstrapVDisplay<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    port: jint,
+    apk_path: JString<'local>,
+    pkcs8_pem: JString<'local>,
+) -> jstring {
+    export(env, |env| {
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| BridgeError::new("adb_invalid_port"))?;
+        let apk: String = env
+            .get_string(&apk_path)
+            .map_err(|_| BridgeError::new("adb_invalid_apk_path"))?
+            .into();
+        let pem = Zeroizing::new(String::from(
+            env.get_string(&pkcs8_pem)
+                .map_err(|_| BridgeError::new("adb_invalid_identity"))?,
+        ));
+        let identity =
+            styx_runtime::android::adb_tls::identity::AdbClientIdentity::from_pkcs8_pem(&pem)
+                .map_err(|_| BridgeError::new("adb_invalid_identity"))?;
+        let outcome = host().runtime.block_on(
+            styx_runtime::android::adb_tls::bootstrap::bootstrap_vdisplay(port, &apk, &identity),
+        );
+        match outcome {
+            Ok(output) => Ok(json!({
+                "ok": true,
+                "output": output.trim(),
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error": {
+                    "code": "adb_bootstrap_failed",
+                    "detail": err.to_string(),
+                    "uncertain": true,
+                }
+            })),
+        }
+    })
 }
