@@ -378,7 +378,9 @@ impl AndroidCommand {
                     return Err(ErrorCategory::InvalidRequest);
                 }
                 if let Some(pkg) = self.arguments.get("package_name")
-                    && !pkg.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                    && !pkg
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 128)
                 {
                     return Err(ErrorCategory::InvalidRequest);
                 }
@@ -416,7 +418,9 @@ impl AndroidCommand {
                     return Err(ErrorCategory::InvalidRequest);
                 }
                 if let Some(act) = self.arguments.get("action")
-                    && !act.as_str().is_some_and(|s| matches!(s, "status" | "cancel"))
+                    && !act
+                        .as_str()
+                        .is_some_and(|s| matches!(s, "status" | "cancel"))
                 {
                     return Err(ErrorCategory::InvalidRequest);
                 }

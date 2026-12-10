@@ -97,11 +97,8 @@ fn android_result(mut value: Value, device: &DeviceId) -> CallToolResult {
         let mime_type = screenshot.get("mime_type")?.as_str()?.to_owned();
         Some(ContentBlock::image(data, mime_type))
     };
-    let image = extract_image(&mut value).or_else(|| {
-        value
-            .get_mut("observation")
-            .and_then(|obs| extract_image(obs))
-    });
+    let image =
+        extract_image(&mut value).or_else(|| value.get_mut("observation").and_then(extract_image));
     // The image is MCP image content only; metadata/text retain no base64 copy.
     let mut result = CallToolResult::structured(value);
     result.is_error = Some(!ok);
@@ -177,8 +174,17 @@ mod tests {
         let serialized = serde_json::to_value(&result).unwrap();
         assert_eq!(serialized["content"][1]["type"], "image");
         assert_eq!(serialized["content"][1]["data"], "bmVzdGVk");
-        assert!(!serialized["content"][0]["text"].as_str().unwrap().contains("bmVzdGVk"));
-        assert!(serialized["structuredContent"]["observation"]["screenshot"].get("data").is_none());
+        assert!(
+            !serialized["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("bmVzdGVk")
+        );
+        assert!(
+            serialized["structuredContent"]["observation"]["screenshot"]
+                .get("data")
+                .is_none()
+        );
     }
 
     #[test]

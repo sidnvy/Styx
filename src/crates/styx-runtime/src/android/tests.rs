@@ -184,13 +184,18 @@ impl AndroidPlatform for FakeAndroid {
                 Ok(rec)
             }
             "android_intervention_status" => {
-                let act = arguments.get("action").and_then(Value::as_str).unwrap_or("status");
+                let act = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
                 let mut slot = self.intervention.lock().unwrap();
                 if act == "cancel" {
                     slot.take();
                     return Ok(json!({"ok": true, "status": "cancelled"}));
                 }
-                Ok(slot.clone().unwrap_or_else(|| json!({"ok": true, "status": "none"})))
+                Ok(slot
+                    .clone()
+                    .unwrap_or_else(|| json!({"ok": true, "status": "none"})))
             }
             _ => Err(ErrorCategory::InvalidRequest),
         }
@@ -692,11 +697,26 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
     });
     wait_android(&relay, &device).await;
 
-    let before_cut = relay.inner.state.lock().unwrap().entries.get(&device).cloned().unwrap();
+    let before_cut = relay
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .get(&device)
+        .cloned()
+        .unwrap();
     assert_eq!(net_control.notify_network_changed(true), 1);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let next = relay.inner.state.lock().unwrap().entries.get(&device).cloned();
+            let next = relay
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&device)
+                .cloned();
             if let Some(next) = next
                 && next.transport_generation != before_cut.transport_generation
                 && next.live.load(Ordering::Acquire)
@@ -706,28 +726,45 @@ async fn independent_android_pairing_wss_images_reconnect_disable_and_revoke() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("forced network cutover reconnects immediately");
+    })
+    .await
+    .expect("forced network cutover reconnects immediately");
     wait_android(&relay, &device).await;
 
     platform.device_locked.store(true, Ordering::SeqCst);
     assert_eq!(
-        mcp.call_tool(call("android_observe", json!({"environment_id":device}))).await.unwrap().is_error,
+        mcp.call_tool(call("android_observe", json!({"environment_id":device})))
+            .await
+            .unwrap()
+            .is_error,
         Some(true)
     );
-    let req_int = data(mcp.call_tool(call(
-        "android_request_intervention",
-        json!({"environment_id":device,"display_id":7,"reason":"Complete CAPTCHA"}),
-    )).await.unwrap());
+    let req_int = data(
+        mcp.call_tool(call(
+            "android_request_intervention",
+            json!({"environment_id":device,"display_id":7,"reason":"Complete CAPTCHA"}),
+        ))
+        .await
+        .unwrap(),
+    );
     assert_eq!(req_int["status"], "pending");
-    let st_int = data(mcp.call_tool(call(
-        "android_intervention_status",
-        json!({"environment_id":device,"action":"status"}),
-    )).await.unwrap());
+    let st_int = data(
+        mcp.call_tool(call(
+            "android_intervention_status",
+            json!({"environment_id":device,"action":"status"}),
+        ))
+        .await
+        .unwrap(),
+    );
     assert_eq!(st_int["intervention_id"], "int-1");
-    let cl_int = data(mcp.call_tool(call(
-        "android_intervention_status",
-        json!({"environment_id":device,"action":"cancel"}),
-    )).await.unwrap());
+    let cl_int = data(
+        mcp.call_tool(call(
+            "android_intervention_status",
+            json!({"environment_id":device,"action":"cancel"}),
+        ))
+        .await
+        .unwrap(),
+    );
     assert_eq!(cl_int["status"], "cancelled");
     platform.device_locked.store(false, Ordering::SeqCst);
     let resumed = mcp
@@ -860,7 +897,9 @@ fn turbulence_errors_and_backoff_schedule_behave_as_expected() {
         ConnectFailure::from(LinkError::UpgradeStatus(302)),
         ConnectFailure::from(LinkError::HandshakeRejected),
         ConnectFailure::from(LinkError::Tls(TlsError::HandshakeRejected)),
-        ConnectFailure::from(LinkError::Tls(TlsError::HandshakeIo(std::io::ErrorKind::ConnectionReset))),
+        ConnectFailure::from(LinkError::Tls(TlsError::HandshakeIo(
+            std::io::ErrorKind::ConnectionReset,
+        ))),
     ] {
         assert!(e.retryable && !e.revoked);
     }

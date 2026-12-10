@@ -125,7 +125,11 @@ struct AndroidCapabilities {
     platform: Arc<dyn AndroidPlatform>,
 }
 impl CapabilityRuntime for AndroidCapabilities {
-    fn apply(&self, before: Capabilities, after: Capabilities) -> BoxFuture<'_, Result<(), ErrorCategory>> {
+    fn apply(
+        &self,
+        before: Capabilities,
+        after: Capabilities,
+    ) -> BoxFuture<'_, Result<(), ErrorCategory>> {
         Box::pin(async move {
             if after.exec || after.browser || after.computer {
                 return Err(ErrorCategory::CapabilityUnsupported);
@@ -176,10 +180,18 @@ struct ConnectFailure {
 }
 impl ConnectFailure {
     fn network(code: &'static str) -> Self {
-        Self { code, retryable: true, revoked: false }
+        Self {
+            code,
+            retryable: true,
+            revoked: false,
+        }
     }
     fn terminal(code: &'static str) -> Self {
-        Self { code, retryable: false, revoked: false }
+        Self {
+            code,
+            retryable: false,
+            revoked: false,
+        }
     }
 }
 impl From<LinkError> for ConnectFailure {
@@ -228,7 +240,10 @@ async fn connect(
     };
     let tcp = tokio::time::timeout(
         Duration::from_secs(6),
-        TcpStream::connect((host.as_str(), url.port_or_known_default().expect("WSS port"))),
+        TcpStream::connect((
+            host.as_str(),
+            url.port_or_known_default().expect("WSS port"),
+        )),
     )
     .await
     .map_err(|_| ConnectFailure::network("gateway_connect_timeout"))?
@@ -237,9 +252,15 @@ async fn connect(
         .to_string()
         .try_into()
         .expect("UUID identity");
-    HostWssLink::connect(endpoint, tls, tcp, LinkAuthentication::Bearer(bearer), generation)
-        .await
-        .map_err(ConnectFailure::from)
+    HostWssLink::connect(
+        endpoint,
+        tls,
+        tcp,
+        LinkAuthentication::Bearer(bearer),
+        generation,
+    )
+    .await
+    .map_err(ConnectFailure::from)
 }
 
 pub async fn run(
@@ -271,9 +292,12 @@ pub async fn run_with_network(
     let device = credentials.device_id.clone();
     let mut endpoint =
         url::Url::parse(&credentials.gateway_origin).map_err(|_| ErrorCategory::InvalidRequest)?;
-    endpoint.set_scheme("wss").map_err(|_| ErrorCategory::InvalidRequest)?;
+    endpoint
+        .set_scheme("wss")
+        .map_err(|_| ErrorCategory::InvalidRequest)?;
     endpoint.set_path(&format!("/styx/host/v3/{}/exec", device.as_str()));
-    let endpoint = LinkEndpoint::parse(endpoint.as_str()).map_err(|_| ErrorCategory::InvalidRequest)?;
+    let endpoint =
+        LinkEndpoint::parse(endpoint.as_str()).map_err(|_| ErrorCategory::InvalidRequest)?;
     let pin = TrustAnchorPin::parse_hex(&credentials.anchor_sha256.to_hex())
         .map_err(|_| ErrorCategory::IntegrityFailure)?;
     let namespace = paired_gateway_namespace(&pin);
@@ -281,10 +305,18 @@ pub async fn run_with_network(
         .map_err(|_| ErrorCategory::IntegrityFailure)?;
     let bearer = SecretBearer::from_protected_reader(credentials.credential.to_string())
         .map_err(|_| ErrorCategory::IntegrityFailure)?;
-    let generation: HostGeneration = uuid::Uuid::new_v4().to_string().try_into().expect("UUID identity");
+    let generation: HostGeneration = uuid::Uuid::new_v4()
+        .to_string()
+        .try_into()
+        .expect("UUID identity");
     let settings = HostSettings::open(
         files_dir,
-        Capabilities { exec: false, browser: false, computer: false, android: true },
+        Capabilities {
+            exec: false,
+            browser: false,
+            computer: false,
+            android: true,
+        },
     )?;
     if settings.current().exec || settings.current().browser || settings.current().computer {
         return Err(ErrorCategory::CapabilityUnsupported);
@@ -327,7 +359,11 @@ pub async fn run_with_network(
         report(
             &callback,
             &device,
-            if reconnect { "reconnecting" } else { "connecting" },
+            if reconnect {
+                "reconnecting"
+            } else {
+                "connecting"
+            },
             None,
             StatusMeta {
                 transport_drain: None,
@@ -372,7 +408,8 @@ pub async fn run_with_network(
                 let (ready, mut readiness) = tokio::sync::oneshot::channel();
                 let mut ready_at: Option<tokio::time::Instant> = None;
                 let result = {
-                    let running = protocol.run_connection_with_readiness(&mut link, &stop, Some(ready));
+                    let running =
+                        protocol.run_connection_with_readiness(&mut link, &stop, Some(ready));
                     tokio::pin!(running);
                     let mut awaiting_ready = true;
                     loop {
@@ -420,21 +457,37 @@ pub async fn run_with_network(
                 }
                 let close = link.shutdown(Duration::from_secs(2)).await;
                 if matches!(result, Err(ProtocolError::PairingRevoked)) {
-                    terminal = Some((ErrorCategory::Unauthorized, "revoked", "gateway_pairing_revoked"));
+                    terminal = Some((
+                        ErrorCategory::Unauthorized,
+                        "revoked",
+                        "gateway_pairing_revoked",
+                    ));
                     break;
                 }
                 if stop.is_cancelled() {
                     break;
                 }
                 if matches!(result, Err(ProtocolError::BootstrapMismatch)) {
-                    terminal = Some((ErrorCategory::ProtocolMismatch, "failed", "gateway_protocol_rejected"));
+                    terminal = Some((
+                        ErrorCategory::ProtocolMismatch,
+                        "failed",
+                        "gateway_protocol_rejected",
+                    ));
                     break;
                 }
-                if cutover || ready_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(HEALTHY_SESSION_RESET_SECS)) {
+                if cutover
+                    || ready_at.is_some_and(|t| {
+                        t.elapsed() >= Duration::from_secs(HEALTHY_SESSION_RESET_SECS)
+                    })
+                {
                     attempt = 0;
                 }
                 match result {
-                    Err(ProtocolError::NegotiationRejected | ProtocolError::InvalidFrame | ProtocolError::OwnerRegistrationRejected) => "gateway_protocol_transient",
+                    Err(
+                        ProtocolError::NegotiationRejected
+                        | ProtocolError::InvalidFrame
+                        | ProtocolError::OwnerRegistrationRejected,
+                    ) => "gateway_protocol_transient",
                     Err(ProtocolError::Busy) => "gateway_busy",
                     _ if cutover => "network_changed",
                     _ if close.is_err() => "link_close_deadline",
@@ -443,7 +496,11 @@ pub async fn run_with_network(
             }
             Err(err) if !err.retryable => {
                 terminal = Some((
-                    if err.revoked { ErrorCategory::Unauthorized } else { ErrorCategory::ProtocolMismatch },
+                    if err.revoked {
+                        ErrorCategory::Unauthorized
+                    } else {
+                        ErrorCategory::ProtocolMismatch
+                    },
                     if err.revoked { "revoked" } else { "failed" },
                     err.code,
                 ));
@@ -503,7 +560,13 @@ pub async fn run_with_network(
         }
     }
 
-    report(&callback, &device, "stopping", terminal.as_ref().map(|(_, _, c)| *c), StatusMeta::plain(seen_net, transport_drain));
+    report(
+        &callback,
+        &device,
+        "stopping",
+        terminal.as_ref().map(|(_, _, c)| *c),
+        StatusMeta::plain(seen_net, transport_drain),
+    );
     let cleared = clear(platform).await;
     settings.close().await;
     loop {
@@ -513,18 +576,42 @@ pub async fn run_with_network(
         {
             break;
         }
-        report(&callback, &device, "stopping", Some("host_cleanup_pending"), StatusMeta::plain(seen_net, transport_drain));
+        report(
+            &callback,
+            &device,
+            "stopping",
+            Some("host_cleanup_pending"),
+            StatusMeta::plain(seen_net, transport_drain),
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     if let Some((category, state, code)) = terminal {
-        report(&callback, &device, state, Some(code), StatusMeta::plain(seen_net, transport_drain));
+        report(
+            &callback,
+            &device,
+            state,
+            Some(code),
+            StatusMeta::plain(seen_net, transport_drain),
+        );
         return Err(category);
     }
     if let Err(error) = cleared {
-        report(&callback, &device, "failed", Some("android_cleanup_unknown"), StatusMeta::plain(seen_net, transport_drain));
+        report(
+            &callback,
+            &device,
+            "failed",
+            Some("android_cleanup_unknown"),
+            StatusMeta::plain(seen_net, transport_drain),
+        );
         return Err(error);
     }
-    report(&callback, &device, "stopped", None, StatusMeta::plain(seen_net, transport_drain));
+    report(
+        &callback,
+        &device,
+        "stopped",
+        None,
+        StatusMeta::plain(seen_net, transport_drain),
+    );
     Ok(())
 }
 

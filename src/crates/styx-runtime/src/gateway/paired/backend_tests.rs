@@ -71,14 +71,25 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
     })));
     assert!(!launch_validator.is_valid(&json!({"display_id":7})));
     let open_url_schema = serde_json::to_value(
-        display_tools.iter().find(|tool| tool.name == "android_open_url").unwrap(),
-    ).unwrap();
+        display_tools
+            .iter()
+            .find(|tool| tool.name == "android_open_url")
+            .unwrap(),
+    )
+    .unwrap();
     let open_url_v = jsonschema::validator_for(&open_url_schema["inputSchema"]).unwrap();
-    assert!(open_url_v.is_valid(&json!({"url":"https://example.com","display_id":7,"observe_after":true})));
+    assert!(
+        open_url_v
+            .is_valid(&json!({"url":"https://example.com","display_id":7,"observe_after":true}))
+    );
     assert!(!open_url_v.is_valid(&json!({"display_id":7})));
     let stop_app_schema = serde_json::to_value(
-        display_tools.iter().find(|tool| tool.name == "android_stop_app").unwrap(),
-    ).unwrap();
+        display_tools
+            .iter()
+            .find(|tool| tool.name == "android_stop_app")
+            .unwrap(),
+    )
+    .unwrap();
     let stop_app_v = jsonschema::validator_for(&stop_app_schema["inputSchema"]).unwrap();
     assert!(stop_app_v.is_valid(&json!({"package_name":"com.example.app"})));
     assert!(!stop_app_v.is_valid(&json!({})));
@@ -96,15 +107,25 @@ fn frozen_tools_and_exec_arguments_preserve_legacy_edges() {
         assert_eq!(props["display_id"]["minimum"], 0);
     }
     let req_int = serde_json::to_value(
-        display_tools.iter().find(|t| t.name == "android_request_intervention").unwrap(),
-    ).unwrap();
+        display_tools
+            .iter()
+            .find(|t| t.name == "android_request_intervention")
+            .unwrap(),
+    )
+    .unwrap();
     let req_v = jsonschema::validator_for(&req_int["inputSchema"]).unwrap();
-    assert!(req_v.is_valid(&json!({"reason": "Complete CAPTCHA", "display_id": 7, "wait_seconds": 10})));
+    assert!(
+        req_v.is_valid(&json!({"reason": "Complete CAPTCHA", "display_id": 7, "wait_seconds": 10}))
+    );
     assert!(!req_v.is_valid(&json!({})));
     assert!(!req_v.is_valid(&json!({"reason": "x", "wait_seconds": 60})));
     let st_int = serde_json::to_value(
-        display_tools.iter().find(|t| t.name == "android_intervention_status").unwrap(),
-    ).unwrap();
+        display_tools
+            .iter()
+            .find(|t| t.name == "android_intervention_status")
+            .unwrap(),
+    )
+    .unwrap();
     let st_v = jsonschema::validator_for(&st_int["inputSchema"]).unwrap();
     assert!(st_v.is_valid(&json!({"action": "status", "wait_seconds": 5})));
     assert!(!st_v.is_valid(&json!({"action": "unknown"})));
