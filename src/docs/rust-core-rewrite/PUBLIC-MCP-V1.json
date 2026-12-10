@@ -6,7 +6,7 @@
     "name": "styx-vnext",
     "version": "0.1.0"
   },
-  "instructions": "Exec tasks belong to the selected Host runtime, not a conversation. Closing a conversation or reconnecting Gateway leaves them running. Use list_execution_tasks on that Host to recover a task ID, write_stdin with the same environment_id to read or continue it, and stop_execution_task to stop an authorized task. Quitting Host stops its tasks; they are not resumed on relaunch. Unknown action outcomes must be inspected, never automatically replayed. One conversation may use multiple Hosts. Use list_execution_environments to resolve a named device, then send its environment_id with each action. If multiple Hosts are paired and the target is unclear, ask which Host to use. Only a single paired Host is selected by default. An offline selected Host never falls back to another device. Prefer browser_* over Desktop computer tools for web pages and web applications; reserve desktop_list_tools/desktop_call for native desktop applications, OS dialogs, or non-browser UI because desktop automation shares the host screen and input focus. Use Exec for CLI/process work. The agent chooses the tool; failed calls never trigger local automatic fallback. Browser element targets belong to this chat and current observation: use browser_snapshot without filename to get fresh targets after navigation, tab changes, human interaction or reconnection. Default to exec_command for Git/GitHub clone, downloads (curl/wget), file operations, builds, tests and other CLI/development work. Interactive foreground or TTY sessions managed by exec_command/write_stdin are Exec sessions. Do not open Terminal or another desktop terminal through Spotlight, launchers or computer tools to paste these commands. If Exec fails, is disconnected, or reports authentication, permission or sandbox errors, check get_execution_environment_status, resolve the specific Exec issue or report the blocker; never use a desktop terminal to bypass it. Desktop automation uses the target Host native CUA MCP directly through desktop_list_tools and desktop_call. Call desktop_list_tools(environment_id) to see that Host native tool catalog and instructions (or pass names for full native schemas), and call desktop_call(environment_id, tool, arguments) with verbatim native tool names and arguments (including get_guide, list_windows, get_window_state, click, set_value, type_text, press_key, scroll, run_steps, and check_permissions). Native tool outputs, images, structuredContent, and refusals are returned verbatim; inspect unknown transport outcomes instead of replaying. Use the app bundle identifier or observed PID when localized app names do not match. An explicitly requested GUI workflow may use computer tools; this does not authorize bypassing an Exec restriction. Do not replace desktop tools with osascript, AppleScript/System Events, JXA or shell-driven input automation, including when a computer tool fails. Those paths have separate macOS permissions and can expose a node authorization prompt. For computer_snapshot_required or stale element references, observe again and use the new references; never reuse another conversation's references. For a permission or connection error, check get_execution_environment_status and report the specific missing permission or connection. Do not reset permissions or request additional Node/System Events access as a desktop fallback. Only use application scripting when the user explicitly requests that scripting workflow, explain its separate Automation permission before the first invocation, and let the user grant it through macOS. Styx desktop permission does not authorize that separate path. Host capability settings belong to the selected Host. For an authorized request to change them, use set_execution_environment_capabilities with only the requested fields. Disabling stops existing tasks of that capability; other capabilities and device pairing remain active. Read get_execution_environment_status after an incomplete or unknown update; do not automatically resend. Configured is not proof of native OS permission or executor readiness. Browser automation attaches to the user's real Chrome/Edge/Chromium browser on the selected Host via the Styx Chrome Extension Bridge, keeping sign-ins and cookies without launching an isolated Playwright browser or direct CDP. Omitting `browser_session_id` (or passing `\"new\"`) opens an isolated background Chrome Tab Group (`Styx · N`) for this conversation so parallel browser sessions run concurrently without switching your active tab or stealing OS window focus. Pass `browser_session_id: \"existing-browser\"` when you specifically want to inspect or control the user's existing open Chrome tabs; another conversation operating the same session requires explicit `take_over_browser_session`. `browser_close` detaches cleanly without closing Chrome or other parallel sessions. Batch related read-only inspections or multi-file edits into compound `exec_command` calls instead of many small fragmented calls. `exec_command` defaults to `yield_time_ms: 10000` (max `60000`); pass `30000`–`60000` for builds or tests, or run commands exceeding 60s in the background writing logs and exit status to files instead of tight polling loops. For long multi-phase tasks, write progress checkpoints to disk and summarize at phase boundaries so work resumes cleanly across turns.",
+  "instructions": "Exec tasks belong to the selected Host runtime, not a conversation. Closing a conversation or reconnecting Gateway leaves them running. Use list_execution_tasks on that Host to recover a task ID, write_stdin with the same environment_id to read or continue it, and stop_execution_task to stop an authorized task. Quitting Host stops its tasks; they are not resumed on relaunch. Unknown action outcomes must be inspected, never automatically replayed. One conversation may use multiple Hosts. Use list_execution_environments to resolve a named device, then send its environment_id with each action. If multiple Hosts are paired and the target is unclear, ask which Host to use. Only a single paired Host is selected by default. An offline selected Host never falls back to another device. Prefer browser_* over Desktop computer tools for web pages and web applications; reserve desktop_list_tools/desktop_call for native desktop applications, OS dialogs, or non-browser UI because desktop automation shares the host screen and input focus. Use Exec for CLI/process work. The agent chooses the tool; failed calls never trigger local automatic fallback. Browser element targets belong to this chat and current observation: use browser_snapshot without filename to get fresh targets after navigation, tab changes, human interaction or reconnection. Default to exec_command for Git/GitHub clone, downloads (curl/wget), file operations, builds, tests and other CLI/development work. Interactive foreground or TTY sessions managed by exec_command/write_stdin are Exec sessions. Do not open Terminal or another desktop terminal through Spotlight, launchers or computer tools to paste these commands. If Exec fails, is disconnected, or reports authentication, permission or sandbox errors, check get_execution_environment_status, resolve the specific Exec issue or report the blocker; never use a desktop terminal to bypass it. Desktop automation uses the target Host native CUA MCP directly through desktop_list_tools and desktop_call. Call desktop_list_tools(environment_id) to see that Host native tool catalog and instructions (or pass names for full native schemas), and call desktop_call(environment_id, tool, arguments) with verbatim native tool names and arguments (including get_guide, list_windows, get_window_state, click, set_value, type_text, press_key, scroll, run_steps, and check_permissions). Native tool outputs, images, structuredContent, and refusals are returned verbatim; inspect unknown transport outcomes instead of replaying. Use the app bundle identifier or observed PID when localized app names do not match. An explicitly requested GUI workflow may use computer tools; this does not authorize bypassing an Exec restriction. Do not replace desktop tools with osascript, AppleScript/System Events, JXA or shell-driven input automation, including when a computer tool fails. Those paths have separate macOS permissions and can expose a node authorization prompt. For computer_snapshot_required or stale element references, observe again and use the new references; never reuse another conversation's references. For a permission or connection error, check get_execution_environment_status and report the specific missing permission or connection. Do not reset permissions or request additional Node/System Events access as a desktop fallback. Only use application scripting when the user explicitly requests that scripting workflow, explain its separate Automation permission before the first invocation, and let the user grant it through macOS. Styx desktop permission does not authorize that separate path. Host capability settings belong to the selected Host. For an authorized request to change them, use set_execution_environment_capabilities with only the requested fields. Disabling stops existing tasks of that capability; other capabilities and device pairing remain active. Read get_execution_environment_status after an incomplete or unknown update; do not automatically resend. Configured is not proof of native OS permission or executor readiness. Browser automation attaches to the user's real Chrome/Edge/Chromium browser on the selected Host via the Styx Chrome Extension Bridge, keeping sign-ins and cookies without launching an isolated Playwright browser or direct CDP. Omitting `browser_session_id` (or passing `\"new\"`) opens an isolated background Chrome Tab Group (`Styx \u00b7 N`) for this conversation so parallel browser sessions run concurrently without switching your active tab or stealing OS window focus. Pass `browser_session_id: \"existing-browser\"` when you specifically want to inspect or control the user's existing open Chrome tabs; another conversation operating the same session requires explicit `take_over_browser_session`. `browser_close` detaches cleanly without closing Chrome or other parallel sessions. Batch related read-only inspections or multi-file edits into compound `exec_command` calls instead of many small fragmented calls. `exec_command` defaults to `yield_time_ms: 10000` (max `60000`); pass `30000`\u2013`60000` for builds or tests, or run commands exceeding 60s in the background writing logs and exit status to files instead of tight polling loops. For long multi-phase tasks, write progress checkpoints to disk and summarize at phase boundaries so work resumes cleanly across turns.",
   "tools": [
     {
       "name": "exec_command",
@@ -36,7 +36,7 @@
           },
           "max_output_tokens": {
             "type": "number",
-            "description": "Maximum output budget in tokens (1-10000, default 10000 ≈ 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
+            "description": "Maximum output budget in tokens (1-10000, default 10000 \u2248 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
           },
           "environment_id": {
             "type": "string",
@@ -104,7 +104,7 @@
           },
           "max_output_tokens": {
             "type": "number",
-            "description": "Maximum output budget in tokens (1-10000, default 10000 ≈ 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
+            "description": "Maximum output budget in tokens (1-10000, default 10000 \u2248 40 KB). Exited commands exceeding the budget return head+tail truncated output with exit_code and original_token_count instead of a pending session."
           },
           "environment_id": {
             "type": "string",
@@ -214,7 +214,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -248,7 +248,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -297,7 +297,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -334,7 +334,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -438,7 +438,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -480,7 +480,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -516,7 +516,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -567,7 +567,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -608,7 +608,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -677,7 +677,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -710,7 +710,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -759,7 +759,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -793,7 +793,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -822,7 +822,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -861,7 +861,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -910,7 +910,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -973,7 +973,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1018,7 +1018,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1079,7 +1079,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1124,7 +1124,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1162,7 +1162,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1206,7 +1206,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1254,7 +1254,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "required": [
@@ -1295,7 +1295,7 @@
           },
           "browser_session_id": {
             "type": "string",
-            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx · N`), running in parallel without stealing focus."
+            "description": "Host Browser session ID from list_browser_sessions (e.g. a `bg-...` Tab Group session or `existing-browser` for existing user tabs), or \"new\" to create a new background Tab Group session. Omit to use or auto-create this conversation's background Chrome Tab Group (`Styx \u00b7 N`), running in parallel without stealing focus."
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1613,7 +1613,7 @@
     },
     {
       "name": "android_launch_app",
-      "description": "Launch an installed Android application by package name (and optional activity class) onto a target display_id (default 0).",
+      "description": "Launch an installed Android application by package name (and optional activity class) onto a target display_id (default 0). Set observe_after: true to return the settled screen tree (and optional/auto screenshot) in the same call.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1642,6 +1642,50 @@
             "type": "boolean",
             "default": false,
             "description": "Whether to clear any existing task stack when launching."
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
@@ -1657,8 +1701,122 @@
       }
     },
     {
+      "name": "android_open_url",
+      "description": "Open a Deep Link / URL (https:// or app scheme such as taobao://, alipays://, etc.) directly on a target Android display_id to jump straight to a deep page without navigating through home/splash screens. Supports observe_after: true.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "Deep link or http(s) URL to open via ACTION_VIEW."
+          },
+          "package_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional package name to pin the ACTION_VIEW intent to a specific app."
+          },
+          "display_id": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Target Android display ID (default 0)."
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "android_stop_app",
+      "description": "Force-stop a stuck or misbehaving Android application by package_name via the Tier 2 vdisplay helper so it can be relaunched cleanly.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "package_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Target Android application package name to force-stop (protected system/host packages are refused)."
+          }
+        },
+        "required": [
+          "package_name"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "android_observe",
-      "description": "Read the selected Android Host screen and permission state. Return an accessibility tree with observation_id and node_id values; optionally return a screenshot directly as MCP image content. Use fresh observations for actions. The Host must have its Android capability and AccessibilityService enabled.",
+      "description": "Read the selected Android Host screen and permission state. Returns a compact, semantically pruned accessibility tree (default compact: true) with observation_id and node_id values; automatically captures a screenshot on sparse hybrid/canvas screens (<5 nodes) unless screenshot is explicitly set.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1682,11 +1840,27 @@
           },
           "max_nodes": {
             "type": "integer",
-            "default": 500
+            "default": 300
           },
           "max_dimension": {
             "type": "integer",
-            "default": 1280
+            "default": 1024
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
           }
         },
         "required": [],
@@ -1701,7 +1875,7 @@
     },
     {
       "name": "android_act",
-      "description": "Perform one Android action using this caller's current observation_id. Node actions require an observed node_id; coordinate actions use the observed screen coordinates. The Host checks permission, lock state and observation freshness. An unknown result must be observed, never automatically replayed.",
+      "description": "Perform one Android action. Static node/coordinate actions require a fresh observation_id; dynamic actions (wait_for, tap_text, set_text_focused, key, sleep) operate live on display_id. Pass observe_after: true to return the updated screen in the same call.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1734,7 +1908,12 @@
                   "swipe",
                   "back",
                   "home",
-                  "recents"
+                  "recents",
+                  "wait_for",
+                  "tap_text",
+                  "set_text_focused",
+                  "key",
+                  "sleep"
                 ]
               },
               "node_id": {
@@ -1742,6 +1921,61 @@
               },
               "text": {
                 "type": "string"
+              },
+              "text_gone": {
+                "type": "string",
+                "description": "For wait_for: wait until this text disappears from the screen."
+              },
+              "exact": {
+                "type": "boolean",
+                "default": false,
+                "description": "For wait_for / tap_text: require exact case-insensitive match."
+              },
+              "optional": {
+                "type": "boolean",
+                "default": false,
+                "description": "For tap_text: succeed with skipped=true instead of failing if the text is not present (useful for dismissing optional popups)."
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 15000,
+                "default": 5000,
+                "description": "For wait_for: max wait time in milliseconds."
+              },
+              "submit": {
+                "type": "boolean",
+                "default": false,
+                "description": "For set_text_focused: press Enter after typing."
+              },
+              "key_code": {
+                "type": "string",
+                "enum": [
+                  "enter",
+                  "del",
+                  "backspace",
+                  "tab",
+                  "space",
+                  "escape",
+                  "esc",
+                  "back",
+                  "home",
+                  "recents"
+                ]
+              },
+              "coord_space": {
+                "type": "string",
+                "enum": [
+                  "pixel",
+                  "normalized"
+                ],
+                "default": "pixel",
+                "description": "For tap/swipe: 'pixel' uses display width x height; 'normalized' uses 0..1000 resolution-independent coordinates."
+              },
+              "confirmed_sensitive": {
+                "type": "boolean",
+                "default": false,
+                "description": "Must remain false unless the user explicitly confirmed a payment/transfer/account-deletion action."
               },
               "x": {
                 "type": "number"
@@ -1763,10 +1997,53 @@
               "type"
             ],
             "additionalProperties": false
+          },
+          "observe_after": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
-          "observation_id",
           "action"
         ],
         "additionalProperties": false
@@ -1780,7 +2057,7 @@
     },
     {
       "name": "android_run_steps",
-      "description": "Execute Android actions sequentially on the selected Host using a fresh observation_id. Stops at the first unsuccessful or uncertain step and reports completed steps. Optional observe_after returns the resulting tree. Do not automatically replay a batch after an unknown result.",
+      "description": "Execute multiple Android actions sequentially in one call (including cross-page dynamic macros: wait_for, tap_text, set_text_focused, key, sleep). Pass observe_after: true (and optional screenshot/auto_screenshot) to return the resulting screen directly.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1815,7 +2092,12 @@
                     "swipe",
                     "back",
                     "home",
-                    "recents"
+                    "recents",
+                    "wait_for",
+                    "tap_text",
+                    "set_text_focused",
+                    "key",
+                    "sleep"
                   ]
                 },
                 "node_id": {
@@ -1823,6 +2105,61 @@
                 },
                 "text": {
                   "type": "string"
+                },
+                "text_gone": {
+                  "type": "string",
+                  "description": "For wait_for: wait until this text disappears from the screen."
+                },
+                "exact": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For wait_for / tap_text: require exact case-insensitive match."
+                },
+                "optional": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For tap_text: succeed with skipped=true instead of failing if the text is not present (useful for dismissing optional popups)."
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "minimum": 200,
+                  "maximum": 15000,
+                  "default": 5000,
+                  "description": "For wait_for: max wait time in milliseconds."
+                },
+                "submit": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "For set_text_focused: press Enter after typing."
+                },
+                "key_code": {
+                  "type": "string",
+                  "enum": [
+                    "enter",
+                    "del",
+                    "backspace",
+                    "tab",
+                    "space",
+                    "escape",
+                    "esc",
+                    "back",
+                    "home",
+                    "recents"
+                  ]
+                },
+                "coord_space": {
+                  "type": "string",
+                  "enum": [
+                    "pixel",
+                    "normalized"
+                  ],
+                  "default": "pixel",
+                  "description": "For tap/swipe: 'pixel' uses display width x height; 'normalized' uses 0..1000 resolution-independent coordinates."
+                },
+                "confirmed_sensitive": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Must remain false unless the user explicitly confirmed a payment/transfer/account-deletion action."
                 },
                 "x": {
                   "type": "number"
@@ -1849,11 +2186,50 @@
           },
           "observe_after": {
             "type": "boolean",
-            "default": false
+            "default": false,
+            "description": "Return a fresh observation (observation_id, pruned tree, and optional/auto screenshot) in the same call to save an LLM round-trip."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Explicitly include or omit a JPEG screenshot (when observe_after is true). Omit to allow auto_screenshot on sparse hybrid/canvas screens."
+          },
+          "auto_screenshot": {
+            "type": "boolean",
+            "default": true,
+            "description": "When screenshot is omitted and the pruned accessibility tree has fewer than 5 semantic nodes (e.g. Weex2/Flutter/canvas), automatically capture a screenshot."
+          },
+          "include_tree": {
+            "type": "boolean",
+            "default": true
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "Prune invisible and non-semantic layout container nodes and omit null/false fields to reduce token size by 70-85%."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 300
+          },
+          "max_dimension": {
+            "type": "integer",
+            "default": 1024
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 35,
+            "maximum": 95,
+            "default": 72
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 4000,
+            "default": 700,
+            "description": "Maximum milliseconds to wait for UI events to settle before capturing the post-action observation."
           }
         },
         "required": [
-          "observation_id",
           "steps"
         ],
         "additionalProperties": false
@@ -1862,6 +2238,99 @@
         "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "android_request_intervention",
+      "description": "Notify the user on their Android phone (via live notification and on-screen dynamic pill) that manual intervention is required on a target display (for example CAPTCHA, login, 2FA, or payment confirmation), and optionally wait for the user to mark it resolved.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "display_id": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Target Android display ID requiring user intervention (0 for main physical screen, or a virtual display ID so the user can open its live viewer)."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "Clear English message shown to the user describing what manual action is needed (e.g. 'Complete the slider CAPTCHA to continue')."
+          },
+          "package_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional package name of the Android app requiring user attention."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 25,
+            "default": 0,
+            "description": "Optional seconds (0-25) to wait in this call for user resolution before returning status 'pending', 'resolved', or 'cancelled'."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "android_intervention_status",
+      "description": "Check, wait for, or cancel a manual user intervention request created by android_request_intervention on the selected Android Host.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Device from list_execution_environments. Omit only when exactly one Host is paired. An offline selected Host never falls back to another device."
+          },
+          "intervention_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional intervention_id returned by android_request_intervention. Omit to query the current active intervention."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "cancel"
+            ],
+            "default": "status",
+            "description": "Read or wait on resolution status ('status'), or clear a pending intervention request ('cancel')."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 25,
+            "default": 0,
+            "description": "Optional seconds (0-25) to wait for the user to tap Mark Done before returning."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": true
       }
     }

@@ -9,9 +9,13 @@ pub(super) fn is_public_android_tool(name: &str) -> bool {
             | "android_create_display"
             | "android_destroy_display"
             | "android_launch_app"
+            | "android_open_url"
+            | "android_stop_app"
             | "android_observe"
             | "android_act"
             | "android_run_steps"
+            | "android_request_intervention"
+            | "android_intervention_status"
     )
 }
 
@@ -87,14 +91,14 @@ fn android_result(mut value: Value, device: &DeviceId) -> CallToolResult {
         return failure("outcome_unknown", None, true);
     };
     value["environment_id"] = json!(device);
-    let image = value
-        .get_mut("screenshot")
-        .and_then(Value::as_object_mut)
-        .and_then(|screenshot| {
-            let data = screenshot.remove("data")?.as_str()?.to_owned();
-            let mime_type = screenshot.get("mime_type")?.as_str()?.to_owned();
-            Some(ContentBlock::image(data, mime_type))
-        });
+    let extract_image = |node: &mut Value| -> Option<ContentBlock> {
+        let screenshot = node.get_mut("screenshot")?.as_object_mut()?;
+        let data = screenshot.remove("data")?.as_str()?.to_owned();
+        let mime_type = screenshot.get("mime_type")?.as_str()?.to_owned();
+        Some(ContentBlock::image(data, mime_type))
+    };
+    let image =
+        extract_image(&mut value).or_else(|| value.get_mut("observation").and_then(extract_image));
     // The image is MCP image content only; metadata/text retain no base64 copy.
     let mut result = CallToolResult::structured(value);
     result.is_error = Some(!ok);
@@ -145,6 +149,42 @@ mod tests {
         );
         assert_eq!(serialized["structuredContent"]["screenshot"]["width"], 720);
         assert_eq!(result.is_error, Some(false));
+    }
+
+    #[test]
+    fn android_nested_observation_screenshot_is_extracted_as_mcp_image() {
+        let device = DeviceId::try_from("styx-android-nested-img").unwrap();
+        let result = android_result(
+            json!({
+                "ok": true,
+                "completed_steps": 2,
+                "observation": {
+                    "ok": true,
+                    "observation_id": "obs-2",
+                    "screenshot": {
+                        "mime_type": "image/jpeg",
+                        "data": "bmVzdGVk",
+                        "width": 472,
+                        "height": 1024
+                    }
+                }
+            }),
+            &device,
+        );
+        let serialized = serde_json::to_value(&result).unwrap();
+        assert_eq!(serialized["content"][1]["type"], "image");
+        assert_eq!(serialized["content"][1]["data"], "bmVzdGVk");
+        assert!(
+            !serialized["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("bmVzdGVk")
+        );
+        assert!(
+            serialized["structuredContent"]["observation"]["screenshot"]
+                .get("data")
+                .is_none()
+        );
     }
 
     #[test]

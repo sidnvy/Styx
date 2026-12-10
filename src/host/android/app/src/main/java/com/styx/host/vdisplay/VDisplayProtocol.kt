@@ -13,6 +13,8 @@ object VDisplayProtocol {
     const val EXTRA_VERSION = "version"
     const val PROTOCOL_VERSION = "1"
     const val TX_CALL = IBinder.FIRST_CALL_TRANSACTION
+    const val TX_ATTACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1
+    const val TX_INJECT_MOTION = IBinder.FIRST_CALL_TRANSACTION + 2
     const val MAX_MANAGED_DISPLAYS = 4
 
     val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$")
@@ -23,5 +25,10 @@ object VDisplayProtocol {
         KeyEvent.KEYCODE_HOME,
         KeyEvent.KEYCODE_BACK,
         KeyEvent.KEYCODE_APP_SWITCH,
+        KeyEvent.KEYCODE_DEL,
+        KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_TAB,
+        KeyEvent.KEYCODE_SPACE,
+        KeyEvent.KEYCODE_ESCAPE,
     )
 }

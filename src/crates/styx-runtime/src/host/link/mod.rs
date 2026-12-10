@@ -264,6 +264,9 @@ impl HostWssLink {
     pub fn probe_now(&self) {
         self.probe().probe_now();
     }
+    pub(crate) fn abort_handle(&self) -> CancellationToken {
+        self.stop.clone()
+    }
     /// TCP destination selection remains caller responsibility; TLS identity and
     /// HTTP Host always derive from the same endpoint, and neither redirects nor
     /// Origin/subprotocol/application-v2 inference are allowed.

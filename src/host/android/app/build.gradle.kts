@@ -1,6 +1,9 @@
 import java.util.Properties
 
-plugins { id("com.android.application") }
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
 
 val workspaceVersion = rootProject.file("../../../Cargo.toml").readLines()
     .map { it.trim() }.dropWhile { it != "[workspace.package]" }.drop(1)
@@ -26,7 +29,7 @@ val debugKeystorePath = providers.environmentVariable("STYX_ANDROID_DEBUG_KEYSTO
 
 android {
     namespace = "com.styx.host"
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = "29.0.14206865"
     defaultConfig {
         applicationId = "com.styx.host"
@@ -85,6 +88,9 @@ android {
         // Keep offline reproducible release builds independent of uncached lint-gradle downloads.
         checkReleaseBuilds = false
     }
+    buildFeatures {
+        compose = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -106,4 +112,20 @@ val syncRustLibrary = tasks.register<Sync>("syncRustLibrary") {
 }
 tasks.configureEach {
     if (name in setOf("mergeDebugJniLibFolders", "mergeReleaseJniLibFolders", "mergeDebugNativeLibs", "mergeReleaseNativeLibs")) dependsOn(syncRustLibrary)
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended:1.7.8")
+    implementation("androidx.compose.material3.adaptive:adaptive:1.2.0")
+    implementation("androidx.compose.material3.adaptive:adaptive-layout:1.2.0")
+    implementation("androidx.compose.material3.adaptive:adaptive-navigation:1.2.0")
+    implementation("androidx.window:window:1.5.0")
 }

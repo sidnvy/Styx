@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.display.VirtualDisplayConfig
 import android.hardware.input.InputManager
+import android.media.Image
 import android.media.ImageReader
 import android.os.Binder
 import android.os.Bundle
@@ -30,6 +31,7 @@ import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -57,6 +59,7 @@ object VDisplayHelperMain {
     private const val VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
     private const val VIRTUAL_DISPLAY_FLAG_OWN_FOCUS = 1 shl 14
     private const val DISPLAY_IME_POLICY_HIDE = 2
+    private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2
     private const val STYX_HOST_PACKAGE = "com.styx.host"
 
@@ -73,7 +76,13 @@ object VDisplayHelperMain {
         val virtualDisplay: VirtualDisplay,
         val imageReader: ImageReader,
         val frameLock: Object = Object(),
-        var latestBitmap: Bitmap? = null,
+        var latestImage: Image? = null,
+        var frameSeq: Long = 0L,
+        val surfaceLock: Any = Any(),
+        var attachedSurface: Surface? = null,
+        var viewerToken: IBinder? = null,
+        var viewerDeathRecipient: IBinder.DeathRecipient? = null,
+        @Volatile var lastActivityElapsedMs: Long = SystemClock.elapsedRealtime(),
     )
 
     private val displays = ConcurrentHashMap<Int, ManagedDisplay>()
@@ -100,6 +109,7 @@ object VDisplayHelperMain {
 
         val binder = HelperBinder()
         val selfToken = Binder()
+        startIdleReaper()
         log("started pid=${Process.myPid()} uid=${Process.myUid()}")
         deliveryLoop(binder, selfToken)
     }
@@ -282,14 +292,7 @@ object VDisplayHelperMain {
     }.getOrNull()
 
     private class HelperBinder : Binder() {
-        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code == INTERFACE_TRANSACTION) {
-                reply?.writeString(VDisplayProtocol.INTERFACE_DESCRIPTOR)
-                return true
-            }
-            if (code != VDisplayProtocol.TX_CALL) {
-                return super.onTransact(code, data, reply, flags)
-            }
+        private fun enforceAuthorized(data: Parcel) {
             data.enforceInterface(VDisplayProtocol.INTERFACE_DESCRIPTOR)
             val callingUid = getCallingUid()
             val hostUid = allowedHostUid()
@@ -299,6 +302,41 @@ object VDisplayHelperMain {
             if (!authorized) {
                 throw SecurityException("Unauthorized caller UID $callingUid for VDisplayHelper")
             }
+        }
+
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code == INTERFACE_TRANSACTION) {
+                reply?.writeString(VDisplayProtocol.INTERFACE_DESCRIPTOR)
+                return true
+            }
+            if (code == VDisplayProtocol.TX_ATTACH_SURFACE) {
+                enforceAuthorized(data)
+                val displayId = data.readInt()
+                val hasSurface = data.readInt() != 0
+                val surface = if (hasSurface) Surface.CREATOR.createFromParcel(data) else null
+                val viewerToken = if (hasSurface) data.readStrongBinder() else null
+                val response = attachOrDetachSurface(displayId, surface, viewerToken)
+                reply?.writeNoException()
+                reply?.writeString(response.toString())
+                return true
+            }
+            if (code == VDisplayProtocol.TX_INJECT_MOTION) {
+                enforceAuthorized(data)
+                val displayId = data.readInt()
+                val downTime = data.readLong()
+                val eventTime = data.readLong()
+                val action = data.readInt()
+                val x = data.readFloat()
+                val y = data.readFloat()
+                val ok = injectMotionDirect(displayId, downTime, eventTime, action, x, y)
+                reply?.writeNoException()
+                reply?.writeInt(if (ok) 1 else 0)
+                return true
+            }
+            if (code != VDisplayProtocol.TX_CALL) {
+                return super.onTransact(code, data, reply, flags)
+            }
+            enforceAuthorized(data)
 
             val req = JSONObject(data.readString() ?: "{}")
             val method = req.optString("method")
@@ -349,8 +387,11 @@ object VDisplayHelperMain {
                 "create_display" -> createDisplay(params) to null
                 "destroy_display" -> destroyDisplay(params) to null
                 "launch_app" -> launchApp(params) to null
+                "open_url" -> openUrl(params) to null
+                "stop_app" -> stopApp(params) to null
                 "capture_display" -> captureDisplay(params)
                 "inject_key" -> injectKey(params) to null
+                "inject_text" -> injectText(params) to null
                 "inject_touch" -> injectTouch(params) to null
                 else -> failure("unsupported_method", "Unknown helper method: $method") to null
             }
@@ -382,32 +423,17 @@ object VDisplayHelperMain {
                 )
             }
 
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            // Retain only the latest gralloc Image handle (zero CPU pixel copy / zero Bitmap allocation while idle).
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4)
             val holder = arrayOfNulls<ManagedDisplay>(1)
             reader.setOnImageAvailableListener({ r ->
                 val managed = holder[0] ?: return@setOnImageAvailableListener
-                val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                image.use { img ->
-                    val plane = img.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
-                    val bmpWidth = if (pixelStride > 0) width + rowPadding / pixelStride else width
-                    val raw = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888)
-                    raw.copyPixelsFromBuffer(buffer)
-                    val frame = if (bmpWidth != width) {
-                        val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
-                        raw.recycle()
-                        cropped
-                    } else {
-                        raw
-                    }
-                    synchronized(managed.frameLock) {
-                        managed.latestBitmap?.recycle()
-                        managed.latestBitmap = frame
-                        managed.frameLock.notifyAll()
-                    }
+                val fresh = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                synchronized(managed.frameLock) {
+                    runCatching { managed.latestImage?.close() }
+                    managed.latestImage = fresh
+                    managed.frameSeq += 1L
+                    managed.frameLock.notifyAll()
                 }
             }, captureHandler)
 
@@ -534,13 +560,106 @@ object VDisplayHelperMain {
         }
     }
 
+    private fun attachOrDetachSurface(displayId: Int, surface: Surface?, viewerToken: IBinder?): JSONObject {
+        val managed = displays[displayId]
+        if (managed == null) {
+            runCatching { surface?.release() }
+            return failure("display_not_found", "Display $displayId is not a Styx-managed virtual display.")
+        }
+        synchronized(managed.surfaceLock) {
+            val prevToken = managed.viewerToken
+            val prevDeath = managed.viewerDeathRecipient
+            if (prevToken != null && prevDeath != null) {
+                runCatching { prevToken.unlinkToDeath(prevDeath, 0) }
+            }
+            managed.viewerToken = null
+            managed.viewerDeathRecipient = null
+
+            val prevSurface = managed.attachedSurface
+            if (surface != null && surface.isValid) {
+                try {
+                    managed.virtualDisplay.setSurface(surface)
+                    managed.attachedSurface = surface
+                    if (viewerToken != null) {
+                        val recipient = IBinder.DeathRecipient {
+                            synchronized(managed.surfaceLock) {
+                                if (managed.viewerToken === viewerToken) {
+                                    log("viewer died; restoring ImageReader surface on display id=$displayId")
+                                    restoreImageReaderSurfaceLocked(managed)
+                                }
+                            }
+                        }
+                        managed.viewerToken = viewerToken
+                        managed.viewerDeathRecipient = recipient
+                        runCatching { viewerToken.linkToDeath(recipient, 0) }
+                    }
+                    if (prevSurface != null && prevSurface !== surface) {
+                        runCatching { prevSurface.release() }
+                    }
+                    log("attached live surface to display id=$displayId (${managed.width}x${managed.height})")
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("display_id", displayId)
+                        .put("attached", true)
+                        .put("width", managed.width)
+                        .put("height", managed.height)
+                } catch (error: Throwable) {
+                    runCatching { surface.release() }
+                    runCatching { managed.virtualDisplay.setSurface(managed.imageReader.surface) }
+                    managed.attachedSurface = null
+                    return failure(
+                        "surface_attach_failed",
+                        "Failed to attach live surface to display $displayId: ${error.message ?: error.javaClass.simpleName}",
+                    )
+                }
+            } else {
+                runCatching { surface?.release() }
+                restoreImageReaderSurfaceLocked(managed)
+                log("detached live surface from display id=$displayId")
+                return JSONObject()
+                    .put("ok", true)
+                    .put("display_id", displayId)
+                    .put("attached", false)
+                    .put("width", managed.width)
+                    .put("height", managed.height)
+            }
+        }
+    }
+
+    private fun restoreImageReaderSurfaceLocked(managed: ManagedDisplay) {
+        val prevToken = managed.viewerToken
+        val prevDeath = managed.viewerDeathRecipient
+        if (prevToken != null && prevDeath != null) {
+            runCatching { prevToken.unlinkToDeath(prevDeath, 0) }
+        }
+        managed.viewerToken = null
+        managed.viewerDeathRecipient = null
+        val prevSurface = managed.attachedSurface
+        managed.attachedSurface = null
+        runCatching { managed.virtualDisplay.setSurface(managed.imageReader.surface) }
+        if (prevSurface != null) {
+            runCatching { prevSurface.release() }
+        }
+    }
+
     private fun releaseManagedDisplay(managed: ManagedDisplay) {
+        synchronized(managed.surfaceLock) {
+            val prevToken = managed.viewerToken
+            val prevDeath = managed.viewerDeathRecipient
+            if (prevToken != null && prevDeath != null) {
+                runCatching { prevToken.unlinkToDeath(prevDeath, 0) }
+            }
+            managed.viewerToken = null
+            managed.viewerDeathRecipient = null
+            runCatching { managed.attachedSurface?.release() }
+            managed.attachedSurface = null
+        }
+        synchronized(managed.frameLock) {
+            runCatching { managed.latestImage?.close() }
+            managed.latestImage = null
+        }
         runCatching { managed.virtualDisplay.release() }
         runCatching { managed.imageReader.close() }
-        synchronized(managed.frameLock) {
-            managed.latestBitmap?.recycle()
-            managed.latestBitmap = null
-        }
     }
 
     private fun cleanupAllDisplays() {
@@ -606,12 +725,132 @@ object VDisplayHelperMain {
                 "Failed to launch $component on display $displayId: ${exec.output.trim().take(240)}",
             )
         }
+        touchDisplayActivity(displayId)
         return JSONObject()
             .put("ok", true)
             .put("package_name", pkg)
             .put("component", component)
             .put("display_id", displayId)
             .put("launched", true)
+    }
+
+    private fun touchDisplayActivity(displayId: Int) {
+        displays[displayId]?.lastActivityElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun startIdleReaper() {
+        val idleMinutes = (System.getenv("STYX_VDISPLAY_IDLE_MINUTES")?.toLongOrNull() ?: 30L).coerceIn(0L, 1440L)
+        if (idleMinutes <= 0L) return
+        val idleMs = idleMinutes * 60_000L
+        val t = Thread({
+            while (true) {
+                try {
+                    Thread.sleep(60_000L)
+                    val now = SystemClock.elapsedRealtime()
+                    val toReap = mutableListOf<Int>()
+                    synchronized(displayLock) {
+                        for ((id, managed) in displays) {
+                            val hasViewer = synchronized(managed.surfaceLock) { managed.attachedSurface != null }
+                            if (!hasViewer && (now - managed.lastActivityElapsedMs) >= idleMs) {
+                                toReap.add(id)
+                            }
+                        }
+                        for (id in toReap) {
+                            displays.remove(id)?.let { managed ->
+                                releaseManagedDisplay(managed)
+                                log("auto-destroyed idle virtual display id=$id after ${idleMinutes}m")
+                            }
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    return@Thread
+                } catch (_: Throwable) {
+                }
+            }
+        }, "styx-vdisplay-reaper")
+        t.isDaemon = true
+        t.start()
+    }
+
+    private fun openUrl(params: JSONObject): JSONObject {
+        val rawUrl = params.optString("url", "").trim()
+        if (rawUrl.isEmpty() || rawUrl.length > 2048 || rawUrl.any { it.isISOControl() || it.isWhitespace() }) {
+            return failure("invalid_arguments", "Invalid URL.")
+        }
+        val scheme = rawUrl.substringBefore("://", "").lowercase()
+        val blockedSchemes = setOf("file", "content", "intent", "javascript", "data", "android-app")
+        if (scheme.isEmpty() || scheme in blockedSchemes || !Regex("^[a-z][a-z0-9+.-]{1,31}$").matches(scheme)) {
+            return failure("invalid_arguments", "Unsupported or unsafe URL scheme: $scheme")
+        }
+        val displayId = params.optInt("display_id", Display.DEFAULT_DISPLAY)
+        if (displayId < 0) {
+            return failure("invalid_arguments", "display_id must be nonnegative.")
+        }
+        val dm = shellContext.getSystemService(DisplayManager::class.java)
+        if (dm.getDisplay(displayId) == null) {
+            return failure("display_not_found", "Target Android display $displayId does not exist.")
+        }
+        val pkg = params.optString("package_name", "").trim().ifEmpty { null }
+        if (pkg != null && !VDisplayProtocol.PACKAGE_NAME_REGEX.matches(pkg)) {
+            return failure("invalid_arguments", "Invalid Android package_name.")
+        }
+        val cmd = mutableListOf(
+            "/system/bin/cmd",
+            "activity",
+            "start-activity",
+            "--user",
+            "0",
+            "--display",
+            displayId.toString(),
+            "-W",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            rawUrl,
+            "-f",
+            "0x10000000",
+        )
+        if (pkg != null) {
+            cmd.add("-p")
+            cmd.add(pkg)
+        }
+        val exec = runCommand(cmd, timeoutSec = 10)
+        if (exec.exitCode != 0 || exec.output.contains("Error:", ignoreCase = true) ||
+            exec.output.contains("Exception", ignoreCase = false)
+        ) {
+            return failure(
+                "open_url_failed",
+                "Failed to open URL on display $displayId: ${exec.output.trim().take(240)}",
+            )
+        }
+        touchDisplayActivity(displayId)
+        return JSONObject()
+            .put("ok", true)
+            .put("url", rawUrl)
+            .put("display_id", displayId)
+            .put("opened", true)
+    }
+
+    private fun stopApp(params: JSONObject): JSONObject {
+        val pkg = params.optString("package_name", "").trim()
+        if (!VDisplayProtocol.PACKAGE_NAME_REGEX.matches(pkg)) {
+            return failure("invalid_arguments", "Invalid Android package_name.")
+        }
+        val protectedPkgs = setOf("com.styx.host", "com.android.systemui", "android", "com.android.settings")
+        if (pkg in protectedPkgs) {
+            return failure("protected_package", "Cannot force-stop protected package $pkg.")
+        }
+        val exec = runCommand(
+            listOf("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg),
+            timeoutSec = 8,
+        )
+        if (exec.exitCode != 0) {
+            return failure("stop_app_failed", "Failed to stop $pkg: ${exec.output.trim().take(200)}")
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("package_name", pkg)
+            .put("stopped", true)
     }
 
     private fun resolveLauncherComponent(pkg: String): String? {
@@ -646,19 +885,48 @@ object VDisplayHelperMain {
 
     private fun captureDisplay(params: JSONObject): Pair<JSONObject, ByteArray?> {
         val displayId = params.optInt("display_id", -1)
-        val maxDimension = params.optInt("max_dimension", 1280).coerceIn(128, 4096)
+        val maxDimension = params.optInt("max_dimension", 1024).coerceIn(128, 4096)
+        val quality = params.optInt("quality", 72).coerceIn(35, 95)
         val managed = displays[displayId]
             ?: return failure("display_not_found", "Display $displayId is not a Styx-managed virtual display.") to null
+        managed.lastActivityElapsedMs = SystemClock.elapsedRealtime()
 
         var copy: Bitmap? = null
-        val deadline = SystemClock.elapsedRealtime() + 350L
-        synchronized(managed.frameLock) {
-            while (managed.latestBitmap == null) {
-                val remaining = deadline - SystemClock.elapsedRealtime()
-                if (remaining <= 0) break
-                managed.frameLock.wait(remaining)
+        val hadLiveSurface = synchronized(managed.surfaceLock) {
+            val live = managed.attachedSurface
+            if (live != null && live.isValid) {
+                runCatching { managed.virtualDisplay.setSurface(managed.imageReader.surface) }
+                true
+            } else {
+                false
             }
-            copy = managed.latestBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        try {
+            val seqBefore = synchronized(managed.frameLock) { managed.frameSeq }
+            val hasPrior = synchronized(managed.frameLock) { managed.latestImage != null }
+            val waitBudget = when {
+                hadLiveSurface && hasPrior -> 110L
+                hadLiveSurface -> 220L
+                else -> 320L
+            }
+            val deadline = SystemClock.elapsedRealtime() + waitBudget
+            synchronized(managed.frameLock) {
+                while (managed.latestImage == null || (hadLiveSurface && managed.frameSeq == seqBefore)) {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    if (remaining <= 0) break
+                    managed.frameLock.wait(remaining)
+                }
+                copy = managed.latestImage?.let { img -> copyImageToBitmap(img, managed.width, managed.height) }
+            }
+        } finally {
+            if (hadLiveSurface) {
+                synchronized(managed.surfaceLock) {
+                    val live = managed.attachedSurface
+                    if (live != null && live.isValid) {
+                        runCatching { managed.virtualDisplay.setSurface(live) }
+                    }
+                }
+            }
         }
         val bitmap = copy
             ?: return failure("screenshot_timeout", "Virtual display $displayId has not produced a rendered frame yet.") to null
@@ -677,7 +945,7 @@ object VDisplayHelperMain {
             }
             try {
                 val bytes = ByteArrayOutputStream().also {
-                    output.compress(Bitmap.CompressFormat.JPEG, 80, it)
+                    output.compress(Bitmap.CompressFormat.JPEG, quality, it)
                 }.toByteArray()
                 val header = JSONObject()
                     .put("ok", true)
@@ -693,6 +961,69 @@ object VDisplayHelperMain {
         }
     }
 
+    private fun copyImageToBitmap(img: Image, width: Int, height: Int): Bitmap? = runCatching {
+        val plane = img.planes[0]
+        val buffer = plane.buffer
+        buffer.rewind()
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * width
+        val bmpWidth = if (pixelStride > 0) width + rowPadding / pixelStride else width
+        val raw = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888)
+        raw.copyPixelsFromBuffer(buffer)
+        if (bmpWidth != width) {
+            val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+            raw.recycle()
+            cropped
+        } else {
+            raw
+        }
+    }.getOrNull()
+
+    private fun injectText(params: JSONObject): JSONObject {
+        val displayId = params.optInt("display_id", -1)
+        val text = params.optString("text", "")
+        if (displayId < 0) {
+            return failure("invalid_arguments", "display_id must be nonnegative.")
+        }
+        touchDisplayActivity(displayId)
+        if (text.isEmpty() || text.length > 512) {
+            return failure("invalid_arguments", "text must be 1..512 characters.")
+        }
+        val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = kcm.getEvents(text.toCharArray())
+        if (events == null || events.isEmpty()) {
+            return failure("unsupported_characters", "KeyCharacterMap cannot synthesize non-ASCII characters directly.")
+        }
+        val baseTime = SystemClock.uptimeMillis()
+        var injected = 0
+        for ((idx, ev) in events.withIndex()) {
+            val ts = baseTime + idx * 4L
+            val timed = KeyEvent(
+                ts,
+                ts,
+                ev.action,
+                ev.keyCode,
+                ev.repeatCount,
+                ev.metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                ev.scanCode,
+                ev.flags,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+            setEventDisplayId(timed, displayId)
+            if (!injectInputEvent(timed)) {
+                return failure(
+                    "action_not_performed",
+                    "InputManager rejected key injection while typing on display $displayId.",
+                    uncertain = injected > 0,
+                )
+            }
+            injected++
+        }
+        return JSONObject().put("ok", true).put("performed", true).put("events", injected)
+    }
+
     private fun injectKey(params: JSONObject): JSONObject {
         val displayId = params.optInt("display_id", -1)
         val keyCode = params.optInt("key_code", -1)
@@ -702,6 +1033,7 @@ object VDisplayHelperMain {
         if (keyCode !in VDisplayProtocol.ALLOWED_NAV_KEYCODES) {
             return failure("unsupported_action", "Key code $keyCode is not an allowed navigation key.")
         }
+        touchDisplayActivity(displayId)
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(
             now,
@@ -743,6 +1075,7 @@ object VDisplayHelperMain {
         if (displayId < 0) {
             return failure("invalid_arguments", "display_id must be nonnegative.")
         }
+        touchDisplayActivity(displayId)
         val x = params.optDouble("x", Double.NaN).toFloat()
         val y = params.optDouble("y", Double.NaN).toFloat()
         val endX = params.optDouble("end_x", x.toDouble()).toFloat()
@@ -780,6 +1113,31 @@ object VDisplayHelperMain {
         }
     }
 
+    private fun injectMotionDirect(
+        displayId: Int,
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+    ): Boolean {
+        if (displayId < 0 || !x.isFinite() || !y.isFinite()) return false
+        val allowed = action == MotionEvent.ACTION_DOWN ||
+            action == MotionEvent.ACTION_MOVE ||
+            action == MotionEvent.ACTION_UP ||
+            action == MotionEvent.ACTION_CANCEL
+        if (!allowed) return false
+        return injectMotion(
+            displayId = displayId,
+            downTime = downTime,
+            eventTime = eventTime,
+            action = action,
+            x = x,
+            y = y,
+            mode = INJECT_INPUT_EVENT_MODE_ASYNC,
+        )
+    }
+
     private fun injectMotion(
         displayId: Int,
         downTime: Long,
@@ -787,6 +1145,7 @@ object VDisplayHelperMain {
         action: Int,
         x: Float,
         y: Float,
+        mode: Int = INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH,
     ): Boolean {
         val props = arrayOf(MotionEvent.PointerProperties().apply {
             id = 0
@@ -795,7 +1154,7 @@ object VDisplayHelperMain {
         val coords = arrayOf(MotionEvent.PointerCoords().apply {
             this.x = x
             this.y = y
-            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+            pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
             size = 1f
         })
         val event = MotionEvent.obtain(
@@ -816,7 +1175,7 @@ object VDisplayHelperMain {
         )
         return try {
             setEventDisplayId(event, displayId)
-            injectInputEvent(event)
+            injectInputEvent(event, mode)
         } finally {
             event.recycle()
         }
@@ -829,7 +1188,7 @@ object VDisplayHelperMain {
     }
 
     @SuppressLint("PrivateApi")
-    private fun injectInputEvent(event: InputEvent): Boolean {
+    private fun injectInputEvent(event: InputEvent, mode: Int = INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH): Boolean {
         runCatching {
             val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
             val img = imgClass.getDeclaredMethod("getInstance").invoke(null)
@@ -837,7 +1196,7 @@ object VDisplayHelperMain {
                 "injectInputEvent",
                 InputEvent::class.java,
                 Int::class.javaPrimitiveType,
-            ).invoke(img, event, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH) as Boolean
+            ).invoke(img, event, mode) as Boolean
         }
         val imClass = InputManager::class.java
         val im = imClass.getDeclaredMethod("getInstance").invoke(null)
@@ -845,7 +1204,7 @@ object VDisplayHelperMain {
             "injectInputEvent",
             InputEvent::class.java,
             Int::class.javaPrimitiveType,
-        ).invoke(im, event, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH) as Boolean
+        ).invoke(im, event, mode) as Boolean
     }
 
     private data class CommandResult(val exitCode: Int, val output: String)
