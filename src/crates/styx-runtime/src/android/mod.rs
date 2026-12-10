@@ -1,5 +1,7 @@
 //! Android Host composition: the shared identity, WSS, settings and Core lifetime
 //! with an Android executor supplied by the app. No local HTTP or desktop runtime.
+pub mod adb_tls;
+
 use crate::{
     enrollment::client::ReadyCredentials,
     host::{

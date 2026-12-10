@@ -46,6 +46,7 @@ data class StyxUiState(
     val accessibilityEnabled: Boolean = false,
     val hasWriteSecureSettings: Boolean = false,
     val helperConnected: Boolean = false,
+    val adbSelfHealPaired: Boolean = false,
     val notificationsAllowed: Boolean = true,
     val batteryUnrestricted: Boolean = false,
     val virtualDisplays: List<VirtualDisplayInfo> = emptyList(),
@@ -82,6 +83,8 @@ interface StyxActions {
     fun onPasteInvitation()
     fun onPairSubmit()
     fun onForgetPairing()
+    fun onStartAdbPairing()
+    fun onTriggerVDisplayRecovery()
 }
 
 private enum class AdaptiveLayoutMode {
@@ -240,14 +243,36 @@ fun StyxApp(
             title = { Text("Virtual Display Engine") },
             text = {
                 Text(
-                    if (state.helperConnected) {
-                        "Tier 2 Virtual Display Helper (UID 2000) is connected and streaming isolated 60fps screens."
-                    } else {
-                        "Background virtual screens run via a lightweight non-root ADB shell helper (persists until reboot).\n\nRun from your workstation:\nsrc/host/android/vdisplay-helper.sh start"
+                    when {
+                        state.helperConnected && state.adbSelfHealPaired ->
+                            "Tier 2 Virtual Display Helper (UID 2000) is online and on-device zero-PC auto-recovery is paired."
+                        state.helperConnected ->
+                            "Tier 2 Virtual Display Helper (UID 2000) is online. Pair once with Wireless Debugging so Styx can recover automatically after reboots without a PC."
+                        state.adbSelfHealPaired ->
+                            "Tier 2 Helper is offline. Tap Recover Now on a trusted Wi-Fi network to restart it automatically without a PC."
+                        else ->
+                            "Background virtual screens run via a non-root UID-2000 helper. Tap Pair on Device to link Wireless Debugging once for zero-PC auto-recovery, or run:\nsrc/host/android/vdisplay-helper.sh start"
                     },
                 )
             },
-            confirmButton = { TextButton(onClick = { showHelperDialog = false }) { Text("Done") } },
+            dismissButton = {
+                TextButton(onClick = { showHelperDialog = false }) { Text("Close") }
+            },
+            confirmButton = {
+                if (state.adbSelfHealPaired && !state.helperConnected) {
+                    Button(onClick = {
+                        showHelperDialog = false
+                        actions.onTriggerVDisplayRecovery()
+                    }) { Text("Recover Now") }
+                } else if (!state.adbSelfHealPaired) {
+                    Button(onClick = {
+                        showHelperDialog = false
+                        actions.onStartAdbPairing()
+                    }) { Text("Pair on Device") }
+                } else {
+                    TextButton(onClick = { showHelperDialog = false }) { Text("Done") }
+                }
+            },
         )
     }
 

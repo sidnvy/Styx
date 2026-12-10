@@ -823,8 +823,16 @@ internal fun SettingsPane(
                             title = "Virtual Display Engine",
                             statusText = if (state.helperConnected) "Tier 2 Ready" else "Offline",
                             ready = state.helperConnected,
-                            actionLabel = "Guide",
-                            onAction = onShowHelperGuide,
+                            actionLabel = if (!state.helperConnected && state.adbSelfHealPaired) "Recover" else "Guide",
+                            onAction = if (!state.helperConnected && state.adbSelfHealPaired) actions::onTriggerVDisplayRecovery else onShowHelperGuide,
+                        )
+                        ReadinessItem(
+                            icon = Icons.Rounded.Refresh,
+                            title = "Auto-Recovery (Zero-PC)",
+                            statusText = if (state.adbSelfHealPaired) "Paired (Loopback ADB)" else "Not paired",
+                            ready = state.adbSelfHealPaired,
+                            actionLabel = if (state.adbSelfHealPaired) "Recover" else "Pair",
+                            onAction = if (state.adbSelfHealPaired) actions::onTriggerVDisplayRecovery else actions::onStartAdbPairing,
                         )
                         ReadinessItem(
                             icon = Icons.Rounded.NotificationsActive,

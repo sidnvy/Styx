@@ -9,4 +9,7 @@ object NativeHost {
     @JvmStatic external fun forget(platform: AndroidPlatform): String
     @JvmStatic external fun status(): String
     @JvmStatic external fun notifyNetworkChanged(forceReconnect: Boolean): String
+    @JvmStatic external fun adbGenerateIdentity(): String
+    @JvmStatic external fun adbPair(port: Int, pairingCode: String, pkcs8Pem: String): String
+    @JvmStatic external fun adbBootstrapVDisplay(port: Int, apkPath: String, pkcs8Pem: String): String
 }

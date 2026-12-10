@@ -55,6 +55,11 @@ class HostService : Service() {
             )
             if (!stopping.get()) {
                 worker.execute { runCatching { NativeHost.notifyNetworkChanged(switched) } }
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    com.styx.host.vdisplay.selfheal.VDisplaySelfHealCoordinator
+                        .get(applicationContext)
+                        .requestRecoveryAsync("wifi_available")
+                }
             }
         }
 
@@ -124,6 +129,9 @@ class HostService : Service() {
         notifManager.createNotificationChannels(listOf(idleChannel, liveChannel, alertChannel))
         registerNetworkMonitor()
         HostRuntimeState.addListener(notifyImmediately = false, runtimeListener)
+        com.styx.host.vdisplay.selfheal.VDisplaySelfHealCoordinator
+            .get(applicationContext)
+            .requestRecoveryAsync("host_service_create")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
